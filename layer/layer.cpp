@@ -216,18 +216,61 @@ Hud read_hud(VkExtent2D extent) {
         return Hud{};
     return hud;
 }
-void write_frame(Swapchain &s, const uint8_t *data, uint64_t request, float white) {
+// Packed regions keep their physical frame coordinates. Preserve the exact
+// source pixels, including a small rounding margin at fractional UI scales.
+struct CaptureRegion {
+    uint32_t x, y, w, h;
+};
+std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request) {
+    // Match the physical UI geometry in lib/src/util.rs and lib/src/ocr.rs.
+    float ui = 1.f;
+    if (const char *value = getenv("WFFP_GAME_UI_SCALE")) {
+        float parsed = std::strtof(value, nullptr);
+        if (std::isfinite(parsed) && parsed > 0 && parsed <= 3)
+            ui = parsed;
+    }
+    float scale = s.extent.height / 1080.f * ui;
+    std::vector<CaptureRegion> regions;
+    auto add = [&](float x, float y, float w, float h) {
+        auto left = uint32_t(std::clamp(std::floor(x) - 2.f, 0.f, float(s.extent.width)));
+        auto top = uint32_t(std::clamp(std::floor(y) - 2.f, 0.f, float(s.extent.height)));
+        auto right = uint32_t(std::clamp(std::ceil(x + w) + 2.f, 0.f, float(s.extent.width)));
+        auto bottom = uint32_t(std::clamp(std::ceil(y + h) + 2.f, 0.f, float(s.extent.height)));
+        if (right > left && bottom > top)
+            regions.push_back({left, top, right - left, bottom - top});
+    };
+    // Both OCR modes use the primary reference and header accent calibration.
+    add(std::floor(105.f * scale) - 1.f, std::floor(85.f * scale), 3.f, 3.f);
+    add(187.5f * scale, 45.f * scale, 675.f * scale, 45.f * scale);
+    if (read_counter(file("test-capture")) != request)
+        add(s.extent.width / 2.f - 960.f * scale / 2.f,
+            220.f * scale + 240.f * scale - 48.f * scale, 960.f * scale, 48.f * scale);
+    return regions;
+}
+void write_frame(Swapchain &s, const uint8_t *data, const std::vector<CaptureRegion> &regions,
+                 uint64_t request, float white) {
     std::vector<uint8_t> out;
-    out.reserve(24 + size_t(s.extent.width) * s.extent.height * 4);
-    for (char c : std::string("WFF1"))
+    size_t pixels = 0;
+    for (const auto &r : regions)
+        pixels += size_t(r.w) * r.h;
+    out.reserve(24 + regions.size() * 16 + pixels * 4);
+    for (char c : std::string("WFF2"))
         out.push_back(c);
     put32(out, s.extent.width);
     put32(out, s.extent.height);
     put32(out, uint32_t(request));
     put32(out, uint32_t(request >> 32));
-    out.resize(20 + size_t(s.extent.width) * s.extent.height * 4);
-    to_sdr(data, out.data() + 20, size_t(s.extent.width) * s.extent.height, s.format, s.space,
-           white);
+    put32(out, uint32_t(regions.size()));
+    size_t offset = 0;
+    for (const auto &r : regions) {
+        for (uint32_t value : {r.x, r.y, r.w, r.h})
+            put32(out, value);
+        size_t count = size_t(r.w) * r.h;
+        size_t start = out.size();
+        out.resize(start + count * 4);
+        to_sdr(data + offset, out.data() + start, count, s.format, s.space, white);
+        offset += count * pixel_size(s.format);
+    }
     atomic_write(pidfile("frame"), out.data(), out.size());
 }
 // XQueryKeymap observes keys without grabs or windows, including Proton's Xwayland window.
@@ -524,12 +567,55 @@ void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_
             white = f;
     }
     bool compute = q.device->families[q.family].queueFlags & VK_QUEUE_COMPUTE_BIT;
-    if (visible && !capture && compute) {
+    if (capture) {
+        auto start = std::chrono::steady_clock::now();
+        auto regions = capture_regions(s, request);
+        std::vector<VkBufferImageCopy> copies;
+        size_t bytes = 0;
+        for (const auto &r : regions) {
+            VkBufferImageCopy copy{};
+            copy.bufferOffset = bytes;
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageOffset = {int32_t(r.x), int32_t(r.y), 0};
+            copy.imageExtent = {r.w, r.h, 1};
+            copies.push_back(copy);
+            bytes += size_t(r.w) * r.h * pixel_size(s.format);
+        }
+        if (copies.empty())
+            throw std::runtime_error("no valid OCR capture regions");
+        Transfer t(*q.device, consumed);
+        t.init(q.family, bytes);
+        t.begin();
+        t.barrier(image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        q.device->CmdCopyImageToBuffer(t.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       t.buffer, uint32_t(copies.size()), copies.data());
+        t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
+        t.submit(queue, wait_count, waits, visible ? VK_NULL_HANDLE : signal);
+        auto readback = std::chrono::steady_clock::now();
+        write_frame(s, t.mapped, regions, request, white);
+        if (getenv("WFFP_TIMINGS")) {
+            auto ms = [](auto duration) {
+                return std::chrono::duration<double, std::milli>(duration).count();
+            };
+            char message[256];
+            std::snprintf(message, sizeof(message),
+                          "Capture timing: request=%llu, GPU readback %.2f ms, convert/write %.2f ms, %zu bytes from %zu regions",
+                          static_cast<unsigned long long>(request), ms(readback - start),
+                          ms(std::chrono::steady_clock::now() - readback), bytes, regions.size());
+            log(message);
+        }
+        // Capture excludes any visible HUD. Compose it only after the readback,
+        // using its own small rectangle on either the GPU or CPU fallback.
+        if (visible)
+            process(s, image, q, queue, 0, nullptr, signal, hud, false, request, layout,
+                    consumed);
+        return;
+    }
+    if (visible && compute) {
         gpu_composite(s, image, q, queue, wait_count, waits, signal, hud, white, layout, consumed);
         return;
     }
-    uint32_t x = capture ? 0 : hud.x, y = capture ? 0 : hud.y, w = capture ? s.extent.width : hud.w,
-             h = capture ? s.extent.height : hud.h;
+    uint32_t x = hud.x, y = hud.y, w = hud.w, h = hud.h;
     unsigned stride = pixel_size(s.format);
     Transfer t(*q.device, consumed);
     t.init(q.family, size_t(w) * h * stride);
@@ -543,12 +629,6 @@ void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_
                                    &region);
     t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
     t.submit(queue, wait_count, waits, visible ? VK_NULL_HANDLE : signal);
-    if (capture)
-        write_frame(s, t.mapped, request, white);
-    if (visible && compute) {
-        gpu_composite(s, image, q, queue, 0, nullptr, signal, hud, white, layout, consumed);
-        return;
-    }
     if (visible) {
         // Copy only the HUD rectangle back. Pixels outside it are never round-tripped.
         for (uint32_t row = 0; row < hud.h; ++row) {

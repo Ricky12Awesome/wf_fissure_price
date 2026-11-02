@@ -16,6 +16,8 @@ pub enum Error {
     #[error(transparent)]
     InitializeError(#[from] tesseract::InitializeError),
     #[error(transparent)]
+    SetVariableError(#[from] tesseract::SetVariableError),
+    #[error(transparent)]
     SerdeJsonError(#[from] serde_json::Error),
     #[error(transparent)]
     Reqwest(#[from] reqwest::Error),

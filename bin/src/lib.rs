@@ -234,7 +234,9 @@ pub async fn portal_shortcuts(
 
 pub async fn take_screenshot(method: GeometryMethod) -> anyhow::Result<DynamicImage> {
     use ashpd::desktop::screenshot::Screenshot;
+    use std::time::Instant;
 
+    let start = Instant::now();
     let ss = Screenshot::request()
         .interactive(false)
         .modal(false)
@@ -242,11 +244,20 @@ pub async fn take_screenshot(method: GeometryMethod) -> anyhow::Result<DynamicIm
         .await?;
 
     let ss = ss.response()?;
+    let captured = start.elapsed();
     let image = image::open(ss.uri().path())?;
+    let decoded = start.elapsed();
     let geometry = method.get_active_window_geometry()?;
     let [x, y, w, h] = geometry.into();
 
     let image = image.crop_imm(x, y, w, h);
+
+    debug!(
+        "Screenshot timing: portal {:.2} ms, image decode {:.2} ms, geometry/crop {:.2} ms",
+        captured.as_secs_f64() * 1000.0,
+        (decoded - captured).as_secs_f64() * 1000.0,
+        (start.elapsed() - decoded).as_secs_f64() * 1000.0
+    );
 
     Ok(image)
 }

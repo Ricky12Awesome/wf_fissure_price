@@ -81,7 +81,9 @@ Windows-native Direct3D backends are not implemented.
 
 Press **Home** to capture/recognize rewards; press it again to close the HUD.
 The EE.log watcher also triggers capture/close when the default Steam Warframe
-log exists. X11/Xwayland shortcuts are observed inside the game without grabbing
+log exists. Automatic activation retains a deliberate 1.5-second delay for the
+reward screen to appear; hotkey activation skips that delay.
+X11/Xwayland shortcuts are observed inside the game without grabbing
 keys; modifiers such as `Ctrl+Home` work. For native Wayland surfaces, `auto`
 switches to the global-shortcut portal, which may require the compositor's normal
 shortcut authorization. `--game-shortcut portal` forces that path, and `none`
@@ -92,7 +94,8 @@ Press **F8** on **Options → Interface → Customize UI Theme → Theme** to to
 theme/OCR test overlay. It crops only the top menu header, tries the theme filters
 against `CUSTOMIZE UI THEME/THEME` like `examples/theme_threshold.rs`, and displays
 the detected theme, OCR text and match distance. RGB proportions break equal OCR
-scores between themes with similar text colors. Press F8 again to close it;
+scores between themes with similar text colors. The sampled theme is tested
+first, and an exact header match stops the search. Press F8 again to close it;
 Home continues to capture rewards. Set `--test-shortcut-trigger Ctrl+F8` to change
 the test key. Both shortcuts use the selected X11/portal method and are disabled
 by `--game-shortcut none`. The test overlay uses the same Vulkan capture and HUD
@@ -112,6 +115,10 @@ CLI diagnostics to a plain-text file instead of stderr; without `--log`, they go
 to stderr. Vulkan-layer messages are also appended to that file and still go to
 the game's stderr/Proton log. Game stdout and stderr are otherwise unchanged.
 An invalid or unwritable log path stops the launcher before the game starts.
+Debug logs include screenshot portal/decode time in desktop mode, GPU readback
+and conversion/write time in game mode, and filtering, OCR, matching and HUD
+processing times. Both reward and theme-test recognition reuse the initialized
+Tesseract engine across activations; the first recognition includes model loading.
 
 All capture dimensions and HUD positions use physical swapchain pixels, avoiding
 Wayland/X11 desktop scaling factors. `--game-ui-scale` adjusts the reward UI
@@ -184,6 +191,13 @@ Debug builds only write OCR diagnostic PNGs when `WFFP_OCR_DEBUG_DIR` is set
 to an explicit output directory.
 
 The normal visible-HUD path stays on the GPU and only copies the HUD rectangle.
-OCR capture performs a synchronized readback on activation. The current layer
+OCR capture reads back only the reward-name strip, menu header and theme reference
+sample; theme-test capture omits the reward strip. These regions retain their
+original physical pixels and coordinates, including at fractional UI scales and
+ultrawide resolutions. The compact `WFF2` frame message carries original frame
+dimensions/request, a region count, and each region's x/y/width/height followed by
+packed RGBA pixels. The CLI also accepts full-frame `WFF1` messages from older layers.
+Rebuild/install both the CLI and layer with `scripts/install-hud` to enable region capture.
+Capture still performs a synchronized readback on activation. The current layer
 waits for its own GPU work before releasing transient resources; this can add
 frame latency while visible. Queues without compute support use a CPU compositor.

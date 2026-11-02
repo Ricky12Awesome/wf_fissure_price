@@ -18,7 +18,7 @@ use bin::overlay::OverlayAnchor;
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use lib::theme::DEFAULT_THEMES;
 use lib::wfinfo::Items;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use palette::encoding::{FromLinear, IntoLinear};
 use palette::{FromColor, Srgb};
 
@@ -53,7 +53,7 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 }
 fn decode_frame(bytes: &[u8]) -> anyhow::Result<Frame> {
     ensure!(
-        bytes.len() >= 20 && &bytes[..4] == b"WFF1",
+        bytes.len() >= 20 && (&bytes[..4] == b"WFF1" || &bytes[..4] == b"WFF2"),
         "invalid frame header"
     );
     let (w, h) = (u32_at(bytes, 4), u32_at(bytes, 8));
@@ -61,12 +61,56 @@ fn decode_frame(bytes: &[u8]) -> anyhow::Result<Frame> {
         w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS,
         "invalid frame size"
     );
-    ensure!(
-        bytes.len() == 20 + w as usize * h as usize * 4,
-        "truncated frame"
-    );
     let request = u64::from(u32_at(bytes, 12)) | (u64::from(u32_at(bytes, 16)) << 32);
-    let image = RgbaImage::from_raw(w, h, bytes[20..].to_vec()).context("invalid RGBA frame")?;
+    let image = if &bytes[..4] == b"WFF1" {
+        ensure!(
+            bytes.len() == 20 + w as usize * h as usize * 4,
+            "truncated frame"
+        );
+        RgbaImage::from_raw(w, h, bytes[20..].to_vec()).context("invalid RGBA frame")?
+    } else {
+        // WFF2: original dimensions/request, region count, then interleaved
+        // x/y/w/h + tightly packed RGBA data. Validate before allocating a frame.
+        ensure!(bytes.len() >= 24, "truncated region header");
+        let count = u32_at(bytes, 20);
+        ensure!((1..=3).contains(&count), "invalid capture region count");
+        let mut offset = 24;
+        let mut regions = Vec::new();
+        let mut pixels = 0u64;
+        for _ in 0..count {
+            ensure!(bytes.len() - offset >= 16, "truncated capture region");
+            let (x, y, rw, rh) = (
+                u32_at(bytes, offset),
+                u32_at(bytes, offset + 4),
+                u32_at(bytes, offset + 8),
+                u32_at(bytes, offset + 12),
+            );
+            ensure!(
+                rw > 0 && rh > 0 && x < w && y < h && rw <= w - x && rh <= h - y,
+                "capture region outside frame"
+            );
+            pixels += u64::from(rw) * u64::from(rh);
+            ensure!(pixels <= MAX_PIXELS, "oversized capture regions");
+            offset += 16;
+            let length = rw as usize * rh as usize * 4;
+            ensure!(length <= bytes.len() - offset, "truncated region pixels");
+            regions.push((x, y, rw, rh, offset));
+            offset += length;
+        }
+        ensure!(offset == bytes.len(), "trailing capture data");
+        // Sparse reconstruction lets the existing OCR geometry use physical
+        // coordinates without changing text pixels or allocating region copies.
+        let mut image = RgbaImage::new(w, h);
+        for (x, y, rw, rh, offset) in regions {
+            let row_bytes = rw as usize * 4;
+            for row in 0..rh as usize {
+                let dst = ((y as usize + row) * w as usize + x as usize) * 4;
+                let src = offset + row * row_bytes;
+                image.as_mut()[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
+            }
+        }
+        image
+    };
     Ok(Frame {
         image: image.into(),
         request,
@@ -295,7 +339,7 @@ fn position(
     )
 }
 fn render_hud(
-    frame: &Frame,
+    frame: Frame,
     args: &Args,
     items: &Items,
     font: &FontArc,
@@ -317,7 +361,7 @@ fn render_hud(
         ArgDetectionMethod::Custom(t) => Some(t),
     };
     let (rewards, detected_theme) =
-        lib::ocr::reward_image_to_items_scaled(items, frame.image.clone(), detection, ui_scale)?;
+        lib::ocr::reward_image_to_items_scaled(items, frame.image, detection, ui_scale)?;
     if rewards.is_empty() {
         return Ok(None);
     }
@@ -534,6 +578,7 @@ async fn start_portal(
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
+    let ocr_session = lib::ocr::OcrSession::default();
     ensure!(
         !args.command.is_empty(),
         "--overlay-method game requires COMMAND [ARGS...]"
@@ -614,12 +659,16 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .env("WFFP_HOTKEY", &args.shortcut.trigger)
         .env("WFFP_TEST_HOTKEY", &args.test_shortcut_trigger)
         .env("WFFP_GAME_COLOR_SPACE", &args.game_color_space)
+        .env("WFFP_GAME_UI_SCALE", args.game_ui_scale.to_string())
         .env("VK_INSTANCE_LAYERS", layers)
         .env("VK_LAYER_PATH", prepend_path(&layer, "VK_LAYER_PATH")?)
         .env(
             "VK_ADD_IMPLICIT_LAYER_PATH",
             prepend_path(&layer, "VK_ADD_IMPLICIT_LAYER_PATH")?,
         );
+    if log::log_enabled!(log::Level::Debug) {
+        child.env("WFFP_TIMINGS", "1");
+    }
     let mut child = child.spawn().context("could not launch game command")?;
     let args = Arc::new(args);
     let mut interval = tokio::time::interval(Duration::from_millis(30));
@@ -679,20 +728,25 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                         if frames.get(&path) == Some(&modified) || !jobs.is_empty() { continue; }
                         frames.insert(path.clone(),modified);
                         let metadata=entry.metadata()?;
-                        if metadata.len() > 20+MAX_PIXELS*4 { warn!("oversized layer frame ignored"); continue; }
+                        if metadata.len() > 24+3*16+MAX_PIXELS*4 { warn!("oversized layer frame ignored"); continue; }
+                        let read_start = Instant::now();
                         let frame=match fs::read(&path).context("read game frame").and_then(|bytes|decode_frame(&bytes)) {
                             Ok(frame)=>frame,
                             Err(e)=>{warn!("Ignoring invalid layer frame: {e:#}");continue;}
                         };
+                        debug!("Frame read/decode timing: request={}, {:.2} ms, {} bytes", frame.request, read_start.elapsed().as_secs_f64()*1000.0, metadata.len());
                         if frame.request != sequence.load(Ordering::SeqCst) { continue; }
                         let (args,items,font,pid)=(args.clone(),items.clone(),font.clone(),pid.to_owned());
                         let kind = capture_kind(&session, frame.request);
                         jobs.spawn_blocking(move || {
+                            let start = Instant::now();
+                            let request = frame.request;
                             let bytes=match kind {
-                                CaptureKind::Rewards => render_hud(&frame,&args,&items,&font),
+                                CaptureKind::Rewards => render_hud(frame,&args,&items,&font),
                                 CaptureKind::ThemeTest => render_test_hud(&frame,&args,&font),
                             };
-                            (pid,frame.request,bytes)
+                            debug!("OCR/HUD timing: request={request}, {:.2} ms", start.elapsed().as_secs_f64()*1000.0);
+                            (pid,request,bytes)
                         });
                     }
                 }
@@ -702,6 +756,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     clear_huds(&session);
     jobs.shutdown().await;
     drop(dir);
+    drop(ocr_session);
     std::process::exit(
         status
             .code()
@@ -712,6 +767,43 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn region_message(image: &DynamicImage, request: u64, rewards: bool, scale: f32) -> Vec<u8> {
+        let mut regions = vec![
+            ((105.0 * scale) as u32 - 1, (85.0 * scale) as u32, 3, 3),
+            (
+                (187.5 * scale) as u32,
+                (45.0 * scale) as u32,
+                (675.0 * scale) as u32,
+                (45.0 * scale) as u32,
+            ),
+        ];
+        if rewards {
+            regions.push((
+                (image.width() as f32 / 2.0 - 960.0 * scale / 2.0) as u32,
+                (220.0 * scale + 240.0 * scale - 48.0 * scale) as u32,
+                (960.0 * scale) as u32,
+                (48.0 * scale) as u32,
+            ));
+        }
+        let mut bytes = b"WFF2".to_vec();
+        for value in [
+            image.width(),
+            image.height(),
+            request as u32,
+            (request >> 32) as u32,
+            regions.len() as u32,
+        ] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for (x, y, w, h) in regions {
+            for value in [x, y, w, h] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(image.crop_imm(x, y, w, h).to_rgba8().as_raw());
+        }
+        bytes
+    }
 
     #[test]
     fn nidus_hdr_secondary_color_is_used_for_reward_ocr() {
@@ -737,8 +829,9 @@ mod tests {
             };
             draw_text(&mut image, &font, text, x, 430.0 * scale, size, color);
         }
+        let frame = decode_frame(&region_message(&image.into(), 1, true, scale)).unwrap();
         let (names, theme) =
-            lib::ocr::reward_image_to_reward_names_scaled(image.into(), None, None, scale).unwrap();
+            lib::ocr::reward_image_to_reward_names_scaled(frame.image, None, None, scale).unwrap();
         assert_eq!(theme.name, "Nidus");
         assert_eq!(names, ["Braton Prime Barrel"; 4]);
     }
@@ -780,9 +873,9 @@ mod tests {
             "grineer",
         ]);
         let font = load_font(&args).unwrap();
-        let hud = render_test_hud(&Frame { image, request: 1 }, &args, &font)
-            .unwrap()
-            .unwrap();
+        let scale = lib::util::get_scale(&image).unwrap();
+        let frame = decode_frame(&region_message(&image, 1, false, scale)).unwrap();
+        let hud = render_test_hud(&frame, &args, &font).unwrap().unwrap();
         let (width, height) = (u32_at(&hud, 12), u32_at(&hud, 16));
         assert_eq!(&hud[..4], b"WFH1");
         assert_eq!(hud.len(), 28 + width as usize * height as usize * 4);
@@ -822,7 +915,12 @@ mod tests {
         // parse_from bypasses Args::parse's margin normalization.
         args.overlay.margin = bin::overlay::OverlayMargin::new_top(620);
         let font = load_font(&args).unwrap();
-        for (width, height, ui) in [(1920, 1080, 1.0), (2560, 1440, 0.8), (3840, 2160, 1.0)] {
+        for (width, height, ui) in [
+            (1920, 1080, 1.0),
+            (2560, 1440, 0.8),
+            (3840, 2160, 1.0),
+            (3440, 1440, 1.0),
+        ] {
             args.game_ui_scale = ui;
             let scale = height as f32 / 1080.0 * ui;
             let mut screenshot = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 255]));
@@ -849,11 +947,8 @@ mod tests {
                     [255, 255, 255],
                 );
             }
-            let frame = Frame {
-                image: screenshot.into(),
-                request: 1,
-            };
-            let hud = render_hud(&frame, &args, &items, &font)
+            let frame = decode_frame(&region_message(&screenshot.into(), 1, true, scale)).unwrap();
+            let hud = render_hud(frame, &args, &items, &font)
                 .unwrap()
                 .expect("OCR should recognize the synthetic rewards");
             assert_eq!(&hud[..4], b"WFH1");
@@ -883,6 +978,40 @@ mod tests {
         assert_eq!(frame.image.width(), 2);
         msg[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_frame(&msg).is_err());
+    }
+    #[test]
+    fn sparse_frames_preserve_coordinates_and_reject_invalid_regions() {
+        let mut image = RgbaImage::new(1920, 1080);
+        image.put_pixel(105, 85, Rgba([1, 2, 3, 255]));
+        image.put_pixel(480, 412, Rgba([4, 5, 6, 255]));
+        let request = (1u64 << 40) + 7;
+        let bytes = region_message(&image.into(), request, true, 1.0);
+        let frame = decode_frame(&bytes).unwrap();
+        assert_eq!(frame.request, request);
+        assert_eq!(frame.image.dimensions(), (1920, 1080));
+        assert_eq!(frame.image.get_pixel(105, 85), Rgba([1, 2, 3, 255]));
+        assert_eq!(frame.image.get_pixel(480, 412), Rgba([4, 5, 6, 255]));
+        assert_eq!(frame.image.get_pixel(0, 0), Rgba([0; 4]));
+        assert!(decode_frame(&bytes[..23]).is_err());
+        assert!(decode_frame(&bytes[..bytes.len() - 1]).is_err());
+        for (offset, value) in [
+            (20, 0),
+            (20, 4),
+            (24, u32::MAX),
+            (32, 0),
+            (32, 1920),
+            (36, u32::MAX),
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(
+                decode_frame(&invalid).is_err(),
+                "offset={offset}, value={value}"
+            );
+        }
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(decode_frame(&trailing).is_err());
     }
     #[test]
     fn margins_are_physical_and_clamped_to_game_frame() {

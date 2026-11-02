@@ -97,3 +97,27 @@ fn detects_saturated_hdr_theme_headers() {
         assert!(report.distance <= 3, "{name}: {report:?}");
     }
 }
+
+#[test]
+fn reused_engine_does_not_leak_text_between_rewards_headers_and_blank_images() {
+    let _session = lib::ocr::OcrSession::default();
+    let rewards = image::load_from_memory(include_bytes!("fixtures/equinox-hdr.png")).unwrap();
+    let scale = lib::util::get_scale(&rewards).unwrap();
+    let theme = lib::theme::DEFAULT_THEMES
+        .detect_theme(&rewards, scale)
+        .unwrap();
+    let parts = lib::ocr::extract_parts(&rewards, theme, scale);
+    let expected = lib::ocr::image_to_string(&parts[0]).unwrap();
+    assert!(expected.contains("Lex Prime Receiver"), "{expected}");
+    let header = image::load_from_memory(include_bytes!("fixtures/nidus-hdr-header.png")).unwrap();
+    let report =
+        lib::ocr::detect_header_theme(&header, lib::util::get_scale(&header).unwrap()).unwrap();
+    assert_eq!(report.theme.as_deref(), Some("Nidus"));
+    let blank = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        320,
+        70,
+        lib::util::FILTER_BACKGROUND,
+    ));
+    assert!(lib::ocr::image_to_string(&blank).unwrap().is_empty());
+    assert_eq!(lib::ocr::image_to_string(&parts[0]).unwrap(), expected);
+}

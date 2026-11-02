@@ -70,6 +70,7 @@ async fn run_program(args: Args) -> anyhow::Result<()> {
     if matches!(args.overlay.method, bin::args::ArgOverlayMethod::Game) {
         return game::run(args).await;
     }
+    let _ocr_session = lib::ocr::OcrSession::default();
     anyhow::ensure!(
         args.command.is_empty(),
         "game commands require --overlay-method game"

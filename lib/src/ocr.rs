@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use image::{DynamicImage, RgbImage};
 use log::{debug, error};
@@ -11,6 +13,28 @@ use crate::util::{
     PIXEL_REWARD_WIDTH, PIXEL_REWARD_Y, get_scale,
 };
 use crate::wfinfo::{Item, Items};
+
+type OcrEngine = Mutex<Option<Tesseract>>;
+static OCR: Mutex<Weak<OcrEngine>> = Mutex::new(Weak::new());
+
+/// Keep the OCR language model alive across calls, including calls on different
+/// worker threads. The last session releases it before Tesseract shuts down.
+/// Model loading remains lazy, so creating a session does not delay startup.
+pub struct OcrSession {
+    engine: Arc<OcrEngine>,
+}
+
+impl Default for OcrSession {
+    fn default() -> Self {
+        let mut shared = OCR.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let engine = shared.upgrade().unwrap_or_else(|| {
+            let engine = Arc::new(Mutex::new(None));
+            *shared = Arc::downgrade(&engine);
+            engine
+        });
+        Self { engine }
+    }
+}
 
 pub fn extract_parts(image: &DynamicImage, theme: &Theme, scale: f32) -> Vec<DynamicImage> {
     let width = image.width() as f32;
@@ -122,6 +146,8 @@ pub struct HeaderDetection {
 /// Run the theme-threshold example against the live menu header. The crop is
 /// the same 250,60 / 900x60 rectangle at 1440p used by generate_theme_images.rs.
 pub fn detect_header_theme(image: &DynamicImage, scale: f32) -> crate::Result<HeaderDetection> {
+    let _session = OcrSession::default();
+    let start = Instant::now();
     let header = header_crop(image, scale).ok_or(crate::Error::InvalidImageFormat)?;
     let color_guess = DEFAULT_THEMES.detect_theme(image, scale);
     let expected = normalize_string("CUSTOMIZE UI THEME/THEME").to_ascii_uppercase();
@@ -130,10 +156,19 @@ pub fn detect_header_theme(image: &DynamicImage, scale: f32) -> crate::Result<He
         text: String::new(),
         distance: usize::MAX,
     };
-    for theme in DEFAULT_THEMES.iter() {
+    // Try the sampled theme first. An exact match then needs only one OCR pass;
+    // otherwise retain the full search and the original color-based tie break.
+    let candidates = color_guess.into_iter().chain(
+        DEFAULT_THEMES
+            .iter()
+            .filter(|theme| !color_guess.is_some_and(|guess| guess.name == theme.name)),
+    );
+    let mut attempts = 0;
+    for theme in candidates {
         let filter = captured_theme(theme, image, scale, color_guess);
         let (filtered, _) = filter.filter(header.clone());
         let text = image_to_string(&filtered.into())?;
+        attempts += 1;
         let distance =
             levenshtein::levenshtein(&expected, &normalize_string(&text).to_ascii_uppercase());
         debug!(
@@ -151,10 +186,17 @@ pub fn detect_header_theme(image: &DynamicImage, scale: f32) -> crate::Result<He
                 distance,
             };
         }
+        if best.distance == 0 {
+            break;
+        }
     }
     if best.distance > expected.len() / 5 {
         best.theme = None;
     }
+    debug!(
+        "Theme test timing: {attempts} filters/OCR passes in {:.2} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
     Ok(best)
 }
 
@@ -258,8 +300,25 @@ pub fn image_to_string(image: &DynamicImage) -> crate::Result<String> {
         RgbImage::from_pixel(image.width() + 20, image.height() + 20, FILTER_BACKGROUND);
     image::imageops::replace(&mut padded, &image, 10, 10);
 
-    let mut ocr = Tesseract::new(None, Some("eng"))?;
-    ocr.set_page_seg_mode(PageSegMode::PsmSingleBlock);
+    let session = OcrSession::default();
+    let mut cached = session
+        .engine
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut ocr = match cached.take() {
+        Some(ocr) => ocr,
+        None => {
+            let start = Instant::now();
+            let mut ocr =
+                Tesseract::new(None, Some("eng"))?.set_variable("classify_enable_learning", "0")?;
+            ocr.set_page_seg_mode(PageSegMode::PsmSingleBlock);
+            debug!(
+                "OCR engine initialized in {:.2} ms",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            ocr
+        }
+    };
 
     ocr = ocr.set_frame(
         padded.as_raw(),
@@ -274,6 +333,8 @@ pub fn image_to_string(image: &DynamicImage) -> crate::Result<String> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+
+    *cached = Some(ocr);
 
     Ok(result)
 }
@@ -294,6 +355,8 @@ pub fn reward_image_to_reward_names_scaled<'a>(
     theme: Option<&'a Theme>,
     scale: f32,
 ) -> crate::Result<(Vec<String>, &'a Theme)> {
+    let _session = OcrSession::default();
+    let start = Instant::now();
     let themes = themes.unwrap_or(&DEFAULT_THEMES);
 
     let theme = theme
@@ -301,6 +364,7 @@ pub fn reward_image_to_reward_names_scaled<'a>(
         .ok_or(crate::Error::UnknownTheme)?;
 
     let parts = extract_parts(&image, theme, scale);
+    let extraction = start.elapsed();
 
     debug!("Extracted part images");
 
@@ -313,6 +377,13 @@ pub fn reward_image_to_reward_names_scaled<'a>(
             Ok(text)
         })
         .collect::<Result<_, _>>();
+
+    debug!(
+        "Reward timing: filter/extract {:.2} ms, OCR {:.2} ms ({} crops)",
+        extraction.as_secs_f64() * 1000.0,
+        (start.elapsed() - extraction).as_secs_f64() * 1000.0,
+        parts.len()
+    );
 
     match text {
         Ok(text) => Ok((text, theme)),
@@ -339,6 +410,7 @@ pub fn reward_image_to_items_scaled<'a>(
     scale: f32,
 ) -> crate::Result<(Vec<Item>, &'a Theme)> {
     let (text, theme) = reward_image_to_reward_names_scaled(image, None, theme, scale)?;
+    let start = Instant::now();
 
     let mut result = vec![];
     for item_og in text {
@@ -351,5 +423,9 @@ pub fn reward_image_to_items_scaled<'a>(
         result.push(item);
     }
 
+    debug!(
+        "Item matching timing: {:.2} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
     Ok((result, theme))
 }

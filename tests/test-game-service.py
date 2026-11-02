@@ -24,6 +24,20 @@ def wait_for(check, description):
     raise AssertionError("Timed out: " + description)
 
 
+def region_frame(pixels, request, theme_only=False):
+    # Physical coordinates at 1080p; production keeps a rounding margin too.
+    regions = [(104, 85, 3, 3), (187, 45, 676, 45)]
+    if not theme_only:
+        regions.append((480, 412, 960, 48))
+    message = bytearray(b"WFF2" + struct.pack("<IIQI", 1920, 1080, request, len(regions)))
+    for x, y, w, h in regions:
+        message.extend(struct.pack("<4I", x, y, w, h))
+        for row in range(y, y + h):
+            start = (row * 1920 + x) * 4
+            message.extend(pixels[start:start + w * 4])
+    return message
+
+
 def game(fixture):
     assert sys.argv[3:] == ["two words", "-option", "literal*"], sys.argv
     session = Path(os.environ["WFFP_SESSION"])
@@ -31,6 +45,8 @@ def game(fixture):
     assert os.environ["WFFP_GAME_SHORTCUT"] == "none"
     assert os.environ["WFFP_TEST_HOTKEY"] == "Ctrl+F8"
     assert os.environ["WFFP_GAME_COLOR_SPACE"] == "auto"
+    assert os.environ["WFFP_GAME_UI_SCALE"] == "1"
+    assert os.environ["WFFP_TIMINGS"] == "1"
     assert "VK_LAYER_WFFP_hud" in os.environ["VK_INSTANCE_LAYERS"].split(":")
     assert Path(os.environ["WFFP_LOG_FILE"]) == fixture / "hud log.txt"
     print("game stdout is preserved", flush=True)
@@ -45,7 +61,9 @@ def game(fixture):
         request = int(wait_for(lambda: str(toggle_count) if capture_path.exists() and capture_path.read_text() == str(toggle_count) else "", "capture request"))
         assert request == toggle_count, (request, toggle_count)
         pixels = (fixture / "pixels.rgba").read_bytes()
-        frame = b"WFF1" + struct.pack("<IIQ", 1920, 1080, request) + pixels
+        # Keep compatibility with older layers, then exercise sparse captures.
+        frame = (b"WFF1" + struct.pack("<IIQ", 1920, 1080, request) + pixels
+                 if toggle_count == 1 else region_frame(pixels, request))
         temp = session / "frame.tmp"
         temp.write_bytes(frame)
         temp.replace(session / f"frame-{pid}")
@@ -69,7 +87,7 @@ def game(fixture):
     assert (session / "test-capture").read_text() == str(request)
     pixels = (fixture / "theme-pixels.rgba").read_bytes()
     temp = session / "frame.tmp"
-    temp.write_bytes(b"WFF1" + struct.pack("<IIQ", 1920, 1080, request) + pixels)
+    temp.write_bytes(region_frame(pixels, request, theme_only=True))
     temp.replace(session / f"frame-{pid}")
     wait_for(lambda: hud_path.exists() and struct.unpack("<6I", hud_path.read_bytes()[4:28])[2:4] == (760, 170), "theme diagnostic HUD")
     test_toggle_path.write_text("2")
@@ -79,7 +97,7 @@ def game(fixture):
     toggle_path.write_text("4")
     request = int(wait_for(lambda: capture_path.read_text() if capture_path.read_text() != "0" else "", "reward capture after theme test"))
     assert not (session / "test-capture").exists()
-    temp.write_bytes(b"WFF1" + struct.pack("<IIQ", 1920, 1080, request) + (fixture / "pixels.rgba").read_bytes())
+    temp.write_bytes(region_frame((fixture / "pixels.rgba").read_bytes(), request))
     temp.replace(session / f"frame-{pid}")
     wait_for(lambda: hud_path.exists() and struct.unpack("<6I", hud_path.read_bytes()[4:28])[2:4] == (960, 120), "reward HUD after theme test")
     return 37
@@ -132,6 +150,9 @@ def main():
         assert "DEBUG lib::ocr" in logs and "Braton Prime Barrel" in logs, logs
         assert "Detected reward: Braton Prime Barrel" in logs, logs
         assert "Theme test: detected=Equinox" in logs, logs
+        assert "Reward timing:" in logs and "Theme test timing:" in logs, logs
+        assert "Frame read/decode timing:" in logs and "OCR/HUD timing:" in logs, logs
+        assert logs.count("OCR engine initialized in") == 1, "OCR engine reloaded between captures"
         assert "\x1b[" not in logs, "log contains ANSI color escapes"
         assert "game stdout is preserved" not in logs and "game stderr is preserved" not in logs
         session = Path((fixture / "session-path").read_text())

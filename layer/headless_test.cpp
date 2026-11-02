@@ -115,7 +115,12 @@ int main() try {
         {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT}};
     uint64_t request = 0;
     for (auto [format, declared_space] : cases)
-        for (auto extent : {VkExtent2D{640, 360}, VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160}}) {
+        for (auto extent : {VkExtent2D{640, 360}, VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160},
+                            VkExtent2D{3440, 1440}}) {
+            // Exercise fractional UI scales and ultrawide centering in the real
+            // transfer path, rather than only in the Rust protocol simulation.
+            float ui = extent.width == 1920 ? .8f : 1.f;
+            setenv("WFFP_GAME_UI_SCALE", extent.width == 1920 ? "0.8" : "1", 1);
             auto space = wffp::resolve_space(format, declared_space, "auto", true);
             ++request;
             unsigned stride = wffp::pixel_size(format);
@@ -125,6 +130,24 @@ int main() try {
             s.extent = extent;
             s.format = format;
             s.space = space;
+            {
+                auto regions = wffp::capture_regions(s, request);
+                float scale = extent.height / 1080.f * ui;
+                auto contains = [](const wffp::CaptureRegion &r, uint32_t x, uint32_t y,
+                                   uint32_t w, uint32_t h) {
+                    return r.x <= x && r.y <= y && r.x + r.w >= x + w && r.y + r.h >= y + h;
+                };
+                expect(regions.size() == 3, "missing OCR regions");
+                expect(contains(regions[0], uint32_t(105.f * scale) - 1,
+                                uint32_t(85.f * scale), 3, 3), "missing theme reference pixels");
+                expect(contains(regions[1], uint32_t(187.5f * scale), uint32_t(45.f * scale),
+                                uint32_t(675.f * scale), uint32_t(45.f * scale)),
+                       "missing header pixels");
+                expect(contains(regions[2], uint32_t(extent.width / 2.f - 960.f * scale / 2.f),
+                                uint32_t(220.f * scale + 240.f * scale - 48.f * scale),
+                                uint32_t(960.f * scale), uint32_t(48.f * scale)),
+                       "missing reward text pixels");
+            }
             VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ii.imageType = VK_IMAGE_TYPE_2D;
             ii.format = format;
@@ -153,7 +176,9 @@ int main() try {
                 upload.init(family, pixels * stride);
                 std::vector<uint8_t> original(pixels * stride, 255);
                 for (size_t i = 0; i < pixels; ++i)
-                    wffp::encode(original.data() + i * stride, {30.f, 80.f, 150.f}, format, space);
+                    wffp::encode(original.data() + i * stride,
+                                 {30.f + float(i % extent.width % 100),
+                                  50.f + float(i / extent.width % 100), 150.f}, format, space);
                 std::memcpy(upload.mapped, original.data(), original.size());
                 upload.begin();
                 upload.barrier(image, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -221,12 +246,34 @@ int main() try {
                     }
                 std::ifstream capture(wffp::pidfile("frame"), std::ios::binary);
                 std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(capture)), {});
-                expect(bytes.size() == 20 + pixels * 4, "frame message size");
-                expect(!std::memcmp(bytes.data(), "WFF1", 4), "frame magic");
+                expect(bytes.size() >= 24 && bytes.size() < pixels * 4 / 10,
+                       "capture should transfer less than 10% of the frame");
+                expect(!std::memcmp(bytes.data(), "WFF2", 4), "frame magic");
+                expect(wffp::le32(bytes.data() + 4) == extent.width &&
+                           wffp::le32(bytes.data() + 8) == extent.height,
+                       "capture lost original dimensions");
+                expect(wffp::le32(bytes.data() + 20) == 3, "reward capture region count");
                 std::vector<uint8_t> expected(pixels * 4);
                 wffp::to_sdr(original.data(), expected.data(), pixels, format, space, 203);
-                expect(!std::memcmp(bytes.data() + 20, expected.data(), expected.size()),
-                       "capture contains HUD pixels");
+                size_t offset = 24;
+                for (unsigned i = 0; i < 3; ++i) {
+                    expect(bytes.size() - offset >= 16, "missing region header");
+                    auto x = wffp::le32(bytes.data() + offset);
+                    auto y = wffp::le32(bytes.data() + offset + 4);
+                    auto w = wffp::le32(bytes.data() + offset + 8);
+                    auto h = wffp::le32(bytes.data() + offset + 12);
+                    expect(w && h && x + w <= extent.width && y + h <= extent.height,
+                           "invalid capture region");
+                    offset += 16;
+                    expect(bytes.size() - offset >= size_t(w) * h * 4, "missing region pixels");
+                    for (unsigned row = 0; row < h; ++row)
+                        expect(!std::memcmp(bytes.data() + offset + size_t(row) * w * 4,
+                                            expected.data() + (size_t(y + row) * extent.width + x) * 4,
+                                            size_t(w) * 4),
+                               "region pixels changed or include HUD");
+                    offset += size_t(w) * h * 4;
+                }
+                expect(offset == bytes.size(), "unexpected region payload");
                 // Exercise rectangle-only path and semaphore reuse without a capture.
                 wffp::process(s, image, q, queue, 0, nullptr, done, hud, false, request,
                               VK_IMAGE_LAYOUT_GENERAL);
@@ -240,10 +287,19 @@ int main() try {
                 // Exercise the CPU fallback without creating a display or surface.
                 auto flags = d->families[family].queueFlags;
                 d->families[family].queueFlags &= ~VK_QUEUE_COMPUTE_BIT;
-                wffp::process(s, image, q, queue, 0, nullptr, done, hud, false, request,
+                // Theme-only capture on the CPU fallback must still signal the
+                // present semaphore after composing a visible HUD.
+                wffp::counter(wffp::file("test-capture"), request);
+                wffp::process(s, image, q, queue, 0, nullptr, done, hud, true, request,
                               VK_IMAGE_LAYOUT_GENERAL);
                 check(vkQueueSubmit(queue, 1, &consume, VK_NULL_HANDLE));
                 check(vkQueueWaitIdle(queue));
+                std::ifstream theme_capture(wffp::pidfile("frame"), std::ios::binary);
+                std::vector<uint8_t> theme_bytes((std::istreambuf_iterator<char>(theme_capture)), {});
+                expect(theme_bytes.size() < bytes.size() &&
+                           wffp::le32(theme_bytes.data() + 20) == 2,
+                       "theme capture should omit reward pixels");
+                std::filesystem::remove(wffp::file("test-capture"));
                 d->families[family].queueFlags = flags;
                 vkDestroySemaphore(handle, gate, nullptr);
                 vkDestroySemaphore(handle, done, nullptr);

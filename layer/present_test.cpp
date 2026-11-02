@@ -206,8 +206,8 @@ int main() try {
             vkDestroySemaphore(device, acquired, nullptr);
             vkDestroySemaphore(device, rendered, nullptr);
             auto captured = session / ("frame-" + std::to_string(getpid()));
-            expect(std::filesystem::file_size(captured) ==
-                       20 + uint64_t(extent.width) * extent.height * 4,
+            auto capture_size = std::filesystem::file_size(captured);
+            expect(capture_size >= 24 && capture_size < uint64_t(extent.width) * extent.height * 4 / 10,
                    "layer did not capture via present");
             // Enable a visible HUD for subsequent presents, testing hook semaphore reuse.
             std::vector<uint8_t> hud{'W', 'F', 'H', '1'};
