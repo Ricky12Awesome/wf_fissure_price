@@ -30,6 +30,20 @@ int main() try {
     char dir[] = "/tmp/wffp-test-XXXXXX";
     expect(mkdtemp(dir) != nullptr, "temp dir");
     setenv("WFFP_SESSION", dir, 1);
+    auto log_path = wffp::file("hud.log");
+    setenv("WFFP_LOG_FILE", log_path.c_str(), 1);
+    wffp::log("first test message");
+    wffp::log("second test message");
+    {
+        std::ifstream input(log_path);
+        std::string contents((std::istreambuf_iterator<char>(input)), {});
+        expect(contents == "wffp-hud: first test message\nwffp-hud: second test message\n",
+               "layer log should append and flush each message");
+    }
+    log_path = wffp::file("missing/hud.log");
+    setenv("WFFP_LOG_FILE", log_path.c_str(), 1);
+    wffp::log("unwritable log must not stop the game");
+    unsetenv("WFFP_LOG_FILE");
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_1;
     const char *layer = "VK_LAYER_KHRONOS_validation";
@@ -94,10 +108,15 @@ int main() try {
         {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
         {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
         {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_PASS_THROUGH_EXT},
+        {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_PASS_THROUGH_EXT},
+        {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_PASS_THROUGH_EXT},
+        {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT},
         {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT}};
     uint64_t request = 0;
-    for (auto [format, space] : cases)
+    for (auto [format, declared_space] : cases)
         for (auto extent : {VkExtent2D{640, 360}, VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160}}) {
+            auto space = wffp::resolve_space(format, declared_space, "auto", true);
             ++request;
             unsigned stride = wffp::pixel_size(format);
             size_t pixels = size_t(extent.width) * extent.height;

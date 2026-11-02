@@ -1,4 +1,5 @@
 mod game;
+mod logging;
 mod portal;
 
 use std::ops::Deref;
@@ -177,14 +178,17 @@ async fn run_program(args: Args) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() {
-    env_logger::init();
     let args = Args::parse();
+    if let Err(err) = logging::init(args.verbose, args.log.as_deref()) {
+        Args::error(clap::error::ErrorKind::Io, format!("{err:#}"));
+    }
 
-    println!("{}", toml::to_string_pretty(&args).unwrap());
+    debug!("Configuration:\n{}", toml::to_string_pretty(&args).unwrap());
 
     let Err(err) = run_program(args).await else {
         return;
     };
 
+    error!("{err:#}");
     Args::error(clap::error::ErrorKind::InvalidValue, format!("{err:#}"));
 }

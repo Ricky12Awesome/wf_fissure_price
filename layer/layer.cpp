@@ -10,6 +10,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -61,6 +63,7 @@ struct Device {
     PFN_vkSetDeviceLoaderData loader_data{};
     VkPhysicalDeviceMemoryProperties memory{};
     std::vector<VkQueueFamilyProperties> families;
+    std::set<std::string> swapchain_rejections;
 #define FIELD(n) PFN_vk##n n{};
     DEVICE_FUNCTIONS(FIELD)
 #undef FIELD
@@ -133,7 +136,7 @@ struct Swapchain {
     VkSwapchainKHR handle{};
     VkExtent2D extent{};
     VkFormat format{};
-    VkColorSpaceKHR space{};
+    VkColorSpaceKHR space{}; // Resolved pixel encoding; presentation may use PASS_THROUGH.
     std::vector<VkImage> images;
     std::vector<VkSemaphore> ready;
     uint64_t last_capture = 0;
@@ -153,7 +156,14 @@ std::string session() {
 }
 std::string file(const std::string &name) { return session() + "/" + name; }
 std::string pidfile(const std::string &name) { return file(name + "-" + std::to_string(getpid())); }
-void log(const char *s) { std::fprintf(stderr, "wffp-hud: %s\n", s); }
+void log(const char *s) {
+    std::fprintf(stderr, "wffp-hud: %s\n", s);
+    if (const char *path = getenv("WFFP_LOG_FILE"); path && *path)
+        if (auto *out = std::fopen(path, "a")) {
+            std::fprintf(out, "wffp-hud: %s\n", s);
+            std::fclose(out);
+        }
+}
 uint64_t read_counter(const std::string &path) {
     uint64_t n = 0;
     std::ifstream(path) >> n;
@@ -224,10 +234,49 @@ void write_frame(Swapchain &s, const uint8_t *data, uint64_t request, float whit
 // Native Wayland uses the CLI's portal shortcut instead.
 class Keyboard {
     Display *display = nullptr;
-    KeyCode key = 0;
-    unsigned modifiers = 0;
-    bool down = false;
+    struct Binding {
+        KeyCode key = 0;
+        unsigned modifiers = 0;
+        bool down = false;
+        std::string counter_name;
+    } toggle{0, 0, false, "toggle"}, test_toggle{0, 0, false, "test-toggle"};
     std::chrono::steady_clock::time_point last{};
+
+    void initialize(Binding &binding, const char *env, const char *fallback) {
+        std::string trigger = getenv(env) ? getenv(env) : fallback;
+        size_t pos;
+        while ((pos = trigger.find('+')) != std::string::npos) {
+            auto mod = trigger.substr(0, pos);
+            trigger.erase(0, pos + 1);
+            if (mod == "Ctrl" || mod == "Control" || mod == "ctrl" || mod == "control")
+                binding.modifiers |= ControlMask;
+            else if (mod == "Shift" || mod == "shift")
+                binding.modifiers |= ShiftMask;
+            else if (mod == "Alt" || mod == "alt")
+                binding.modifiers |= Mod1Mask;
+            else if (mod == "Super" || mod == "super" || mod == "Meta" || mod == "meta")
+                binding.modifiers |= Mod4Mask;
+            else {
+                log("unknown shortcut modifier");
+                return;
+            }
+        }
+        binding.key = XKeysymToKeycode(display, XStringToKeysym(trigger.c_str()));
+        if (!binding.key)
+            log("unknown shortcut key; use an X11 keysym such as Home or F6");
+    }
+
+    void poll_binding(Binding &binding, const char *keys, unsigned mask) {
+        if (!binding.key)
+            return;
+        bool pressed = (keys[binding.key / 8] & (1 << (binding.key % 8))) &&
+                       (mask & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask)) == binding.modifiers;
+        if (pressed && !binding.down) {
+            auto path = pidfile(binding.counter_name);
+            counter(path, read_counter(path) + 1);
+        }
+        binding.down = pressed;
+    }
 
   public:
     ~Keyboard() {
@@ -252,29 +301,10 @@ class Keyboard {
                 log("X11 shortcut unavailable; use --game-shortcut portal");
                 return;
             }
-            std::string trigger = getenv("WFFP_HOTKEY") ? getenv("WFFP_HOTKEY") : "Home";
-            size_t pos;
-            while ((pos = trigger.find('+')) != std::string::npos) {
-                auto mod = trigger.substr(0, pos);
-                trigger.erase(0, pos + 1);
-                if (mod == "Ctrl" || mod == "Control" || mod == "ctrl" || mod == "control")
-                    modifiers |= ControlMask;
-                else if (mod == "Shift" || mod == "shift")
-                    modifiers |= ShiftMask;
-                else if (mod == "Alt" || mod == "alt")
-                    modifiers |= Mod1Mask;
-                else if (mod == "Super" || mod == "super" || mod == "Meta" || mod == "meta")
-                    modifiers |= Mod4Mask;
-                else {
-                    log("unknown shortcut modifier");
-                    return;
-                }
-            }
-            key = XKeysymToKeycode(display, XStringToKeysym(trigger.c_str()));
-            if (!key)
-                log("unknown shortcut key; use an X11 keysym such as Home or F6");
+            initialize(toggle, "WFFP_HOTKEY", "Home");
+            initialize(test_toggle, "WFFP_TEST_HOTKEY", "F8");
         }
-        if (!display || !key)
+        if (!display)
             return;
         char keys[32];
         XQueryKeymap(display, keys);
@@ -283,11 +313,8 @@ class Keyboard {
         int rx, ry, wx, wy;
         XQueryPointer(display, DefaultRootWindow(display), &root, &child, &rx, &ry, &wx, &wy,
                       &mask);
-        bool pressed = (keys[key / 8] & (1 << (key % 8))) &&
-                       (mask & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask)) == modifiers;
-        if (pressed && !down)
-            counter(pidfile("toggle"), read_counter(pidfile("toggle")) + 1);
-        down = pressed;
+        poll_binding(toggle, keys, mask);
+        poll_binding(test_toggle, keys, mask);
     }
 };
 Keyboard keyboard;
@@ -697,24 +724,51 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpCreateSwapchainKHR(VkDevice device,
                                                       const VkAllocationCallbacks *a,
                                                       VkSwapchainKHR *out) {
     std::shared_ptr<wffp::Device> d;
+    bool wayland = false;
     {
         std::lock_guard guard(wffp::mutex);
         d = wffp::devices.at(device);
+        wayland = wffp::wayland_surfaces.count(info->surface) > 0;
     }
     auto ci = *info;
+    bool wine_wayland = wayland && (getenv("WINEPREFIX") || getenv("STEAM_COMPAT_DATA_PATH"));
+    const char *encoding = getenv("WFFP_GAME_COLOR_SPACE");
+    auto space = wffp::resolve_space(ci.imageFormat, ci.imageColorSpace, encoding, wine_wayland);
+    constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     bool enabled = false;
-    if (!wffp::session().empty() && wffp::pixel_size(ci.imageFormat) &&
-        wffp::supported_space(ci.imageColorSpace) && ci.imageArrayLayers == 1 &&
-        uint64_t(ci.imageExtent.width) * ci.imageExtent.height <= 33177600 &&
-        !(ci.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) &&
-        ci.presentMode != VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR &&
-        ci.presentMode != VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR) {
-        VkSurfaceCapabilitiesKHR caps{};
-        VkImageUsageFlags flags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if (d->instance->caps && d->instance->caps(d->physical, ci.surface, &caps) == VK_SUCCESS &&
-            (caps.supportedUsageFlags & flags) == flags) {
-            ci.imageUsage |= flags;
+    std::string reason;
+    VkSurfaceCapabilitiesKHR caps{};
+    VkResult caps_result = VK_NOT_READY;
+    if (!wffp::session().empty()) {
+        if (!wffp::pixel_size(ci.imageFormat))
+            reason = "unsupported pixel format";
+        else if (!wffp::supported_space(space))
+            reason = ci.imageColorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT
+                ? "unknown pass-through encoding; set --game-color-space hdr10, scrgb, or srgb"
+                : "unsupported color space";
+        else if (ci.imageArrayLayers != 1)
+            reason = "array-layer swapchain is unsupported";
+        else if (uint64_t(ci.imageExtent.width) * ci.imageExtent.height > 33177600)
+            reason = "swapchain exceeds the capture size limit";
+        else if (ci.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)
+            reason = "protected swapchain";
+        else if (ci.presentMode == VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR ||
+                 ci.presentMode == VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR)
+            reason = "shared-present swapchain is unsupported";
+        else if ((ci.imageUsage & transfer) == transfer)
             enabled = true;
+        else if (!d->instance->caps)
+            reason = "surface capability query is unavailable";
+        else {
+            caps_result = d->instance->caps(d->physical, ci.surface, &caps);
+            if (caps_result != VK_SUCCESS)
+                reason = "surface capability query failed";
+            else if ((caps.supportedUsageFlags & transfer) != transfer)
+                reason = "surface lacks transfer-source or transfer-destination usage";
+            else {
+                ci.imageUsage |= transfer;
+                enabled = true;
+            }
         }
     }
     auto result = d->CreateSwapchainKHR(device, &ci, a, out);
@@ -725,14 +779,9 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpCreateSwapchainKHR(VkDevice device,
     s->handle = *out;
     s->extent = ci.imageExtent;
     s->format = ci.imageFormat;
-    s->space = ci.imageColorSpace;
+    s->space = space;
     s->enabled = enabled;
-    {
-        std::lock_guard guard(wffp::mutex);
-        s->wayland = wffp::wayland_surfaces.count(ci.surface) > 0;
-    }
-    if (s->wayland && enabled)
-        wffp::counter(wffp::pidfile("wayland"), 1);
+    s->wayland = wayland;
     if (enabled) {
         uint32_t n = 0;
         result = d->GetSwapchainImagesKHR(device, *out, &n, nullptr);
@@ -740,17 +789,52 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpCreateSwapchainKHR(VkDevice device,
             s->images.resize(n);
             result = d->GetSwapchainImagesKHR(device, *out, &n, s->images.data());
         }
-        s->enabled = result == VK_SUCCESS;
+        s->enabled = result == VK_SUCCESS && n > 0;
+        if (!s->enabled)
+            reason = "swapchain image enumeration failed (VkResult=" + std::to_string(result) + ")";
         s->ready.resize(n);
         VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        for (auto &v : s->ready)
-            if (d->CreateSemaphore(device, &sem, nullptr, &v) != VK_SUCCESS)
+        for (auto &v : s->ready) {
+            auto sem_result = d->CreateSemaphore(device, &sem, nullptr, &v);
+            if (sem_result != VK_SUCCESS) {
                 s->enabled = false;
-        wffp::counter(wffp::pidfile("layer"), uint64_t(s->extent.width) * s->extent.height);
-        wffp::log("Vulkan swapchain attached");
-    } else if (!wffp::session().empty())
-        wffp::log("unsupported swapchain format, color space, protection, or transfer usage; "
-                  "overlay disabled");
+                reason = "present semaphore allocation failed (VkResult=" + std::to_string(sem_result) + ")";
+            }
+        }
+        if (s->enabled) {
+            if (s->wayland)
+                wffp::counter(wffp::pidfile("wayland"), 1);
+            wffp::counter(wffp::pidfile("layer"), uint64_t(s->extent.width) * s->extent.height);
+            // Resizing recreates swapchains; announce attachment only once per process.
+            static std::once_flag attached;
+            std::call_once(attached, [&] {
+                std::string message = "Vulkan swapchain attached";
+                if (ci.imageColorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT) {
+                    const char *name = space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10/PQ" :
+                        space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? "scRGB" : "sRGB";
+                    message += std::string(" (pass-through decoded as ") + name + ", " +
+                        (encoding ? encoding : "auto") + ")";
+                }
+                wffp::log(message.c_str());
+            });
+        }
+    }
+    if (!s->enabled && !reason.empty()) {
+        std::ostringstream message;
+        message << "overlay disabled: " << reason
+                << "; pid=" << getpid() << " format=" << ci.imageFormat << " colorSpace=" << ci.imageColorSpace
+                << " layers=" << ci.imageArrayLayers << " presentMode=" << ci.presentMode
+                << " flags=0x" << std::hex << ci.flags << " imageUsage=0x" << ci.imageUsage
+                << " surfaceUsage=0x" << caps.supportedUsageFlags << std::dec
+                << " capsResult=" << (caps_result == VK_NOT_READY ? "not-queried" : std::to_string(caps_result));
+        // Suppress duplicate diagnostics during resize, while retaining new failure modes.
+        auto key = message.str();
+        std::lock_guard guard(wffp::mutex);
+        if (d->swapchain_rejections.insert(key).second) {
+            message << " extent=" << ci.imageExtent.width << 'x' << ci.imageExtent.height;
+            wffp::log(message.str().c_str());
+        }
+    }
     {
         std::lock_guard guard(wffp::mutex);
         wffp::swaps[*out] = s;

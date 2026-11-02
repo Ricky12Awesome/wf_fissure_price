@@ -1,12 +1,14 @@
-use image::{DynamicImage, GenericImageView, Pixel, RgbImage};
+use std::collections::HashMap;
+
+use image::{DynamicImage, RgbImage};
 use log::{debug, error};
 use palette::{FromColor, Hsl, Srgb};
 use tesseract::{PageSegMode, Tesseract};
 
-use crate::theme::{DEFAULT_THEMES, Theme, Themes};
+use crate::theme::{DEFAULT_THEMES, Theme, Themes, capture_primary, primary_color_difference};
 use crate::util::{
-    FILTER_BACKGROUND, FILTER_FOREGROUND, PIXEL_PROFILE_LINE_X, PIXEL_PROFILE_LINE_Y,
-    PIXEL_REWARD_HEIGHT, PIXEL_REWARD_LINE_HEIGHT, PIXEL_REWARD_WIDTH, PIXEL_REWARD_Y, get_scale,
+    FILTER_BACKGROUND, FILTER_FOREGROUND, PIXEL_REWARD_HEIGHT, PIXEL_REWARD_LINE_HEIGHT,
+    PIXEL_REWARD_WIDTH, PIXEL_REWARD_Y, get_scale,
 };
 use crate::wfinfo::{Item, Items};
 
@@ -25,20 +27,135 @@ pub fn extract_parts(image: &DynamicImage, theme: &Theme, scale: f32) -> Vec<Dyn
     let partial_screenshot =
         image.crop_imm(x as u32, y as u32, reward_width as u32, reward_line as u32);
 
-    let mut theme = theme.clone();
-    if theme.primary.lightness == 1.0 {
-        // Color correction can tint white UI text; sample its displayed color.
-        let [r, g, b] = image
-            .get_pixel(
-                (PIXEL_PROFILE_LINE_X * scale) as u32,
-                (PIXEL_PROFILE_LINE_Y * scale) as u32,
-            )
-            .to_rgb()
-            .0;
-        theme.primary = Hsl::from_color(Srgb::new(r, g, b).into_format::<f32>());
-    }
-
+    let theme = captured_theme(
+        theme,
+        image,
+        scale,
+        DEFAULT_THEMES.detect_theme(image, scale),
+    );
     filter_and_separate_parts_from_part_box(partial_screenshot, &theme)
+}
+
+fn header_crop(image: &DynamicImage, scale: f32) -> Option<DynamicImage> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let (x, y, w, h) = (
+        (187.5 * scale) as u32,
+        (45.0 * scale) as u32,
+        (675.0 * scale) as u32,
+        (45.0 * scale) as u32,
+    );
+    if w == 0
+        || h == 0
+        || x.saturating_add(w) > image.width()
+        || y.saturating_add(h) > image.height()
+    {
+        return None;
+    }
+    Some(image.crop_imm(x, y, w, h))
+}
+
+fn captured_theme(
+    theme: &Theme,
+    image: &DynamicImage,
+    scale: f32,
+    detected: Option<&Theme>,
+) -> Theme {
+    let mut filter = theme.clone();
+    if let Some(color) = capture_primary(image, scale) {
+        if theme.primary.saturation <= 0.05 || detected.is_some_and(|t| t.name == theme.name) {
+            let [r, g, b] = color.0;
+            filter.primary = Hsl::from_color(Srgb::new(r, g, b).into_format::<f32>());
+            if theme.primary.saturation <= 0.05 {
+                // Near-white pixels have unstable HSL hue/saturation. Preserve
+                // their anti-aliased edges using lightness rather than hue.
+                filter.primary_threshold = [360.0, 1.0, filter.primary_threshold[2].max(0.18)];
+            }
+        }
+    }
+    if theme.secondary.saturation > 0.15 {
+        if let Some(header) = header_crop(image, scale) {
+            // The accent-colored suffix is in the right quarter of the header,
+            // matching the secondary-color sample in generate_theme_colors.rs.
+            let rgb: Srgb = Srgb::from_color(theme.secondary);
+            let peak = rgb.red.max(rgb.green).max(rgb.blue);
+            let spread = (peak - rgb.red.min(rgb.green).min(rgb.blue)) / peak.max(f32::EPSILON);
+            let mut colors = HashMap::<[u8; 3], usize>::new();
+            let header = header.to_rgb8();
+            for (x, _, pixel) in header.enumerate_pixels() {
+                if x < header.width() * 3 / 4 {
+                    continue;
+                }
+                let max = pixel.0.iter().copied().max().unwrap_or(0) as f32 / 255.0;
+                let min = pixel.0.iter().copied().min().unwrap_or(0) as f32 / 255.0;
+                // Avoid background colors and pale anti-aliasing fringes. Core
+                // text colors repeat, even when HDR changes their HSL values.
+                if max >= peak * 0.5
+                    && (max - min) / max.max(f32::EPSILON) >= spread * 0.5
+                    && primary_color_difference(theme.secondary, *pixel) <= 0.4
+                {
+                    *colors.entry(pixel.0).or_default() += 1;
+                }
+            }
+            if let Some((color, count)) = colors
+                .iter()
+                .max_by_key(|(color, count)| (**count, **color))
+            {
+                if *count >= 3 {
+                    let [r, g, b] = *color;
+                    filter.secondary = Hsl::from_color(Srgb::new(r, g, b).into_format::<f32>());
+                }
+            }
+        }
+    }
+    filter
+}
+
+#[derive(Debug)]
+pub struct HeaderDetection {
+    pub theme: Option<String>,
+    pub text: String,
+    pub distance: usize,
+}
+
+/// Run the theme-threshold example against the live menu header. The crop is
+/// the same 250,60 / 900x60 rectangle at 1440p used by generate_theme_images.rs.
+pub fn detect_header_theme(image: &DynamicImage, scale: f32) -> crate::Result<HeaderDetection> {
+    let header = header_crop(image, scale).ok_or(crate::Error::InvalidImageFormat)?;
+    let color_guess = DEFAULT_THEMES.detect_theme(image, scale);
+    let expected = normalize_string("CUSTOMIZE UI THEME/THEME").to_ascii_uppercase();
+    let mut best = HeaderDetection {
+        theme: None,
+        text: String::new(),
+        distance: usize::MAX,
+    };
+    for theme in DEFAULT_THEMES.iter() {
+        let filter = captured_theme(theme, image, scale, color_guess);
+        let (filtered, _) = filter.filter(header.clone());
+        let text = image_to_string(&filtered.into())?;
+        let distance =
+            levenshtein::levenshtein(&expected, &normalize_string(&text).to_ascii_uppercase());
+        debug!(
+            "Theme test [{}]: OCR {text:?}, distance {distance}",
+            theme.name
+        );
+        // Several themes share text colors. Use the sampled UI chromaticity to
+        // break equal OCR scores rather than favoring the first white theme.
+        if distance < best.distance
+            || (distance == best.distance && color_guess.is_some_and(|t| t.name == theme.name))
+        {
+            best = HeaderDetection {
+                theme: Some(theme.name.to_string()),
+                text,
+                distance,
+            };
+        }
+    }
+    if best.distance > expected.len() / 5 {
+        best.theme = None;
+    }
+    Ok(best)
 }
 
 pub fn filter_and_separate_parts_from_part_box(

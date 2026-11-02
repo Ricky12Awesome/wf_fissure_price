@@ -1,9 +1,9 @@
+pub mod args;
 pub mod cache;
 pub mod geometry;
 pub mod overlay;
 mod util;
 pub mod watcher;
-pub mod args;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -181,19 +181,30 @@ pub async fn portal_shortcut(
     settings: ShortcutSettings<'_>,
     callback: impl Fn(),
 ) -> anyhow::Result<()> {
+    portal_shortcuts(&[(settings, "Capture Warframe rewards")], |_| callback()).await
+}
+
+/// Bind related actions in one portal session, so the compositor can configure
+/// both shortcuts together and activations are routed to the correct action.
+pub async fn portal_shortcuts(
+    settings: &[(ShortcutSettings<'_>, &str)],
+    callback: impl Fn(&str),
+) -> anyhow::Result<()> {
     use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
     use tokio_stream::StreamExt;
 
     let portal = GlobalShortcuts::new().await?;
     let session = portal.create_session().await?;
+    let session_path: String = serde_json::from_value(serde_json::to_value(&session)?)?;
 
-    let shortcut = NewShortcut::new(
-        settings.id,
-        "Activates this program to screenshot warframe and show overlay",
-    )
-    .preferred_trigger(settings.preferred_trigger);
-
-    let request = portal.bind_shortcuts(&session, &[shortcut], None).await?;
+    let shortcuts = settings
+        .iter()
+        .map(|(settings, description)| {
+            NewShortcut::new(settings.id, *description)
+                .preferred_trigger(settings.preferred_trigger)
+        })
+        .collect::<Vec<_>>();
+    let request = portal.bind_shortcuts(&session, &shortcuts, None).await?;
 
     let response = request.response()?;
 
@@ -208,8 +219,14 @@ pub async fn portal_shortcut(
 
     let mut activated = portal.receive_activated().await?;
 
-    while activated.next().await.is_some() {
-        callback();
+    while let Some(activation) = activated.next().await {
+        if activation.session_handle().as_str() == session_path
+            && settings
+                .iter()
+                .any(|(settings, _)| settings.id == activation.shortcut_id())
+        {
+            callback(activation.shortcut_id());
+        }
     }
 
     Ok(())

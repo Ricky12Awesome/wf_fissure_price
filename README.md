@@ -57,6 +57,10 @@ Add the installation's `bin` directory to `PATH`. Steam launch options:
 
 ```text
 wffp-hud %command%
+# With HUD options:
+wffp-hud --shortcut-trigger Ctrl+Home --overlay-theme legacy %command%
+# With debug logging to a file:
+wffp-hud --verbose --log /tmp/wffp.log -- %command%
 ```
 
 For a native Vulkan executable:
@@ -65,7 +69,7 @@ For a native Vulkan executable:
 wffp-hud /path/to/game arg1 arg2
 ```
 
-`wffp-hud` is a shell script that calls `wffp-cli --overlay-method game -- ...`.
+`wffp-hud` is a shell script that calls `wffp-cli --overlay-method game ...`.
 The CLI starts the game with the layer enabled for that process tree only, and
 keeps OCR, pricing and font rendering in a separate worker. It preserves the
 game command's exit status and removes its private session files on exit.
@@ -84,12 +88,30 @@ shortcut authorization. `--game-shortcut portal` forces that path, and `none`
 disables shortcuts. Gamescope's Xwayland display is queried inside the game, not
 from the CLI's outer desktop environment.
 
-Use the CLI directly to set options before the game command:
+Press **F8** on **Options → Interface → Customize UI Theme → Theme** to toggle a
+theme/OCR test overlay. It crops only the top menu header, tries the theme filters
+against `CUSTOMIZE UI THEME/THEME` like `examples/theme_threshold.rs`, and displays
+the detected theme, OCR text and match distance. RGB proportions break equal OCR
+scores between themes with similar text colors. Press F8 again to close it;
+Home continues to capture rewards. Set `--test-shortcut-trigger Ctrl+F8` to change
+the test key. Both shortcuts use the selected X11/portal method and are disabled
+by `--game-shortcut none`. The test overlay uses the same Vulkan capture and HUD
+path as reward detection, so it requires an attached, supported swapchain.
+
+Set HUD options before the game command. Everything from the executable onward
+is passed to the game unchanged. An explicit `--` separator is optional:
 
 ```sh
-wffp-cli --overlay-method game --shortcut-trigger Ctrl+Home \
+wffp-hud --shortcut-trigger Ctrl+Home \
   --game-ui-scale 1.0 --overlay-theme legacy -- /path/to/game
 ```
+
+`--verbose` (`-v`) enables debug logging, including configuration, theme detection
+and OCR results. `RUST_LOG` can override the log level/filter. `--log FILE` appends
+CLI diagnostics to a plain-text file instead of stderr; without `--log`, they go
+to stderr. Vulkan-layer messages are also appended to that file and still go to
+the game's stderr/Proton log. Game stdout and stderr are otherwise unchanged.
+An invalid or unwritable log path stops the launcher before the game starts.
 
 All capture dimensions and HUD positions use physical swapchain pixels, avoiding
 Wayland/X11 desktop scaling factors. `--game-ui-scale` adjusts the reward UI
@@ -106,6 +128,17 @@ space and pixel format, preserving the game outside the HUD rectangle. Set
 default 203). OCR normalizes to that white and clips highlights. Supported formats
 are RGBA/BGRA 8-bit UNORM/sRGB, both A2 RGB/BGR 10-bit packed formats, and RGBA16F;
 supported spaces are sRGB nonlinear, HDR10 ST2084 and extended sRGB linear.
+Wine/Wayland pass-through swapchains are handled automatically: packed 10-bit
+formats use HDR10/PQ, float16 uses scRGB, and 8-bit formats use sRGB. This infers
+the pixel encoding from common DXGI formats; the native pass-through color space
+and presentation settings are preserved. For a different encoding (for example,
+10-bit SDR), set `--game-color-space srgb`, `hdr10`, or `scrgb`. Explicit Vulkan
+color-space labels take precedence over this setting.
+Theme detection compares the UI reference color's RGB proportions to tolerate
+brightness changes, retains hue cues for saturated text, and OCR calibrates the
+captured primary and header-accent colors. Themes with identical primary colors
+can still be ambiguous; use `--overlay-theme` or
+`--detection-method` to select one explicitly.
 Protected, shared-present, unsupported-format or non-transferable swapchains are
 left untouched and reported in the terminal.
 

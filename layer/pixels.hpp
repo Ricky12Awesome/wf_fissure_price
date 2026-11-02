@@ -71,6 +71,28 @@ inline bool supported_space(VkColorSpaceKHR s) {
     return s == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || s == VK_COLOR_SPACE_HDR10_ST2084_EXT ||
            s == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
 }
+// Wine/Wayland can replace DXGI's color-space label with PASS_THROUGH after
+// configuring the surface through Wayland. Resolve only our pixel decoder;
+// never change the color space passed to the presentation engine.
+inline VkColorSpaceKHR resolve_space(VkFormat format, VkColorSpaceKHR declared,
+                                     const char *mode = nullptr, bool wine_wayland = false) {
+    if (declared != VK_COLOR_SPACE_PASS_THROUGH_EXT)
+        return declared;
+    bool automatic = !mode || !*mode || !std::strcmp(mode, "auto");
+    bool packed10 = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                    format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    bool float16 = format == VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (automatic && !wine_wayland)
+        return declared;
+    if ((automatic || !std::strcmp(mode, "hdr10")) && packed10)
+        return VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    if ((automatic || !std::strcmp(mode, "scrgb")) && float16)
+        return VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+    if ((automatic && pixel_size(format) == 4 && !packed10) ||
+        (!automatic && !std::strcmp(mode, "srgb") && pixel_size(format)))
+        return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    return declared;
+}
 // All compositing happens in linear Rec.709, measured in nits. scRGB 1.0 = 80 nits.
 inline RGB decode(const uint8_t *p, VkFormat f, VkColorSpaceKHR s) {
     RGB c{};

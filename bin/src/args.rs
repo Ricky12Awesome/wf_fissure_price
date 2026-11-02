@@ -357,6 +357,16 @@ pub struct ArgMisc {
 #[cfg_attr(feature = "clap", command(group(clap::ArgGroup::new("shortcut_group").multiple(true))))]
 #[cfg_attr(feature = "clap", command(group(clap::ArgGroup::new("geometry_group").multiple(true))))]
 pub struct Args {
+    #[cfg_attr(feature = "clap", clap(long, short = 'v'))]
+    #[serde(skip)]
+    /// Enable verbose logging
+    pub verbose: bool,
+
+    #[cfg_attr(feature = "clap", clap(long, value_name = "FILE"))]
+    #[serde(skip)]
+    /// Write logs to FILE
+    pub log: Option<PathBuf>,
+
     #[cfg_attr(feature = "clap", clap(long, default_value = "1", value_parser = parse_ui_scale))]
     /// Warframe UI scale multiplier, independent of render resolution and desktop scaling
     pub game_ui_scale: f32,
@@ -364,6 +374,24 @@ pub struct Args {
     #[cfg_attr(feature = "clap", clap(long, default_value = "auto", value_parser = ["auto", "x11", "portal", "none"]))]
     /// In-game shortcut source: X11/Xwayland key polling or native Wayland portal
     pub game_shortcut: String,
+
+    #[cfg_attr(
+        feature = "clap",
+        clap(
+            long,
+            default_value = "auto",
+            value_parser = ["auto", "srgb", "hdr10", "scrgb"]
+        )
+    )]
+    /// Encoding of pass-through Vulkan swapchains
+    ///
+    /// Auto infers common Wine/Wayland formats. An explicit value overrides that
+    /// inference for PASS_THROUGH_EXT without changing labelled swapchains.
+    pub game_color_space: String,
+
+    #[cfg_attr(feature = "clap", clap(long, default_value = "F8"))]
+    /// Shortcut to toggle the theme/header OCR test overlay in game mode
+    pub test_shortcut_trigger: String,
 
     #[cfg_attr(feature = "clap", clap(long))]
     /// Directory containing VkLayer_wffp.json (otherwise locate the installed layer)
@@ -373,9 +401,9 @@ pub struct Args {
     /// TrueType/OpenType font for the in-game HUD
     pub game_font: Option<PathBuf>,
 
-    #[cfg_attr(feature = "clap", clap(last = true, allow_hyphen_values = true))]
+    #[cfg_attr(feature = "clap", clap(trailing_var_arg = true))]
     #[serde(skip)]
-    /// Game command after --, required by --overlay-method game
+    /// Game command and arguments (optionally after --), required by --overlay-method game
     pub command: Vec<std::ffi::OsString>,
 
     #[cfg_attr(feature = "clap", command(flatten))]
@@ -489,5 +517,163 @@ fn parse_ui_scale(value: &str) -> Result<f32, String> {
         Ok(scale)
     } else {
         Err("UI scale must be between 0.5 and 3.0".into())
+    }
+}
+
+#[cfg(all(test, feature = "clap"))]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn test_shortcut_is_configurable_before_the_game_command() {
+        assert_eq!(
+            Args::try_parse_from(["wffp-cli"])
+                .unwrap()
+                .test_shortcut_trigger,
+            "F8"
+        );
+        let args = Args::try_parse_from([
+            "wffp-cli",
+            "--test-shortcut-trigger",
+            "Ctrl+F8",
+            "--",
+            "game",
+            "--test-shortcut-trigger",
+            "F9",
+        ])
+        .unwrap();
+        assert_eq!(args.test_shortcut_trigger, "Ctrl+F8");
+        assert_eq!(
+            args.command,
+            ["game", "--test-shortcut-trigger", "F9"].map(std::ffi::OsString::from)
+        );
+    }
+
+    #[test]
+    fn game_color_space_accepts_supported_encodings_and_defaults_to_auto() {
+        assert_eq!(
+            Args::try_parse_from(["wffp-cli"]).unwrap().game_color_space,
+            "auto"
+        );
+
+        for encoding in ["auto", "srgb", "hdr10", "scrgb"] {
+            let args = Args::try_parse_from(["wffp-cli", "--game-color-space", encoding]).unwrap();
+            assert_eq!(args.game_color_space, encoding);
+        }
+    }
+
+    #[test]
+    fn game_color_space_rejects_unsupported_encoding() {
+        assert!(Args::try_parse_from(["wffp-cli", "--game-color-space", "display-p3"]).is_err());
+    }
+
+    #[test]
+    fn game_color_space_does_not_consume_game_arguments() {
+        let args = Args::try_parse_from([
+            "wffp-cli",
+            "--game-color-space",
+            "hdr10",
+            "game",
+            "--game-color-space",
+            "srgb",
+        ])
+        .unwrap();
+
+        assert_eq!(args.game_color_space, "hdr10");
+        assert_eq!(
+            args.command,
+            ["game", "--game-color-space", "srgb"].map(std::ffi::OsString::from)
+        );
+    }
+
+    #[test]
+    fn hud_options_stop_at_game_command() {
+        let game_args = [
+            "game with spaces",
+            "--game-shortcut",
+            "none",
+            "--help",
+            "--",
+            "",
+            "two words",
+            "literal* glob",
+        ];
+        for separator in [false, true] {
+            let mut argv = vec![
+                "wffp-cli",
+                "--overlay-method",
+                "game",
+                "--game-shortcut",
+                "portal",
+                "--game-ui-scale=0.8",
+            ];
+            if separator {
+                argv.push("--");
+            }
+            argv.extend(game_args);
+            let args = Args::try_parse_from(argv).unwrap();
+            assert!(matches!(args.overlay.method, ArgOverlayMethod::Game));
+            assert_eq!(args.game_shortcut, "portal");
+            assert_eq!(args.game_ui_scale, 0.8);
+            assert_eq!(args.command, game_args.map(std::ffi::OsString::from));
+        }
+    }
+
+    #[test]
+    fn invalid_hud_options_are_not_treated_as_game_commands() {
+        for options in [
+            vec!["--unknown-hud-option", "game"],
+            vec!["--game-shortcut"],
+            vec!["--game-shortcut", "invalid", "game"],
+        ] {
+            let mut argv = vec!["wffp-cli", "--overlay-method", "game"];
+            argv.extend(options);
+            assert!(Args::try_parse_from(argv).is_err());
+        }
+        let help = Args::try_parse_from(["wffp-cli", "--overlay-method", "game", "--help"])
+            .err()
+            .unwrap();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn logging_options_stop_at_game_command() {
+        let args = Args::try_parse_from([
+            "wffp-cli",
+            "--verbose",
+            "--log",
+            "/tmp/wfpp.log",
+            "--overlay-method",
+            "game",
+            "--",
+            "game",
+            "--verbose",
+            "--log",
+            "game.log",
+        ])
+        .unwrap();
+
+        assert!(args.verbose);
+        assert_eq!(args.log, Some(PathBuf::from("/tmp/wfpp.log")));
+        assert_eq!(
+            args.command,
+            ["game", "--verbose", "--log", "game.log",].map(std::ffi::OsString::from)
+        );
+    }
+
+    #[test]
+    fn logging_options_reject_missing_values_and_unknown_flags() {
+        for argv in [
+            vec!["wffp-cli", "--overlay-method", "game", "--log"],
+            vec![
+                "wffp-cli",
+                "--overlay-method",
+                "game",
+                "--unknown-logging-flag",
+            ],
+        ] {
+            assert!(Args::try_parse_from(argv).is_err());
+        }
     }
 }

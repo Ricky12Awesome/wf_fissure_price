@@ -2,4 +2,11 @@
 prices.json
 filtered_items.json
 *.png
+!lib/tests/fixtures/equinox-hdr.png
+!lib/tests/fixtures/theme-menu-header.png
+!lib/tests/fixtures/nidus-hdr-header.png
+!lib/tests/fixtures/nidus-desktop-header.png
+!lib/tests/fixtures/zephyr-hdr-header.png
+!lib/tests/fixtures/stalker-hdr-header.png
+!lib/tests/fixtures/pom2-hdr-header.png
 .idea

@@ -29,7 +29,12 @@ def game(fixture):
     session = Path(os.environ["WFFP_SESSION"])
     (fixture / "session-path").write_text(str(session))
     assert os.environ["WFFP_GAME_SHORTCUT"] == "none"
+    assert os.environ["WFFP_TEST_HOTKEY"] == "Ctrl+F8"
+    assert os.environ["WFFP_GAME_COLOR_SPACE"] == "auto"
     assert "VK_LAYER_WFFP_hud" in os.environ["VK_INSTANCE_LAYERS"].split(":")
+    assert Path(os.environ["WFFP_LOG_FILE"]) == fixture / "hud log.txt"
+    print("game stdout is preserved", flush=True)
+    print("game stderr is preserved", file=sys.stderr, flush=True)
     pid = os.getpid()
     (session / f"layer-{pid}").write_text(str(1920 * 1080))
     hud_path = session / f"hud-{pid}"
@@ -55,6 +60,28 @@ def game(fixture):
         if toggle_count == 1:
             toggle_path.write_text("2")
             wait_for(lambda: not hud_path.exists() and capture_path.read_text() == "0", "toggle closes HUD")
+
+    # Switch from a visible reward HUD to the independent theme diagnostic.
+    test_toggle_path = session / f"test-toggle-{pid}"
+    previous_request = int(capture_path.read_text())
+    test_toggle_path.write_text("1")
+    request = int(wait_for(lambda: capture_path.read_text() if int(capture_path.read_text()) > previous_request else "", "theme test capture"))
+    assert (session / "test-capture").read_text() == str(request)
+    pixels = (fixture / "theme-pixels.rgba").read_bytes()
+    temp = session / "frame.tmp"
+    temp.write_bytes(b"WFF1" + struct.pack("<IIQ", 1920, 1080, request) + pixels)
+    temp.replace(session / f"frame-{pid}")
+    wait_for(lambda: hud_path.exists() and struct.unpack("<6I", hud_path.read_bytes()[4:28])[2:4] == (760, 170), "theme diagnostic HUD")
+    test_toggle_path.write_text("2")
+    wait_for(lambda: not hud_path.exists() and capture_path.read_text() == "0", "theme shortcut closes HUD")
+
+    # Reward capture must still work after closing the theme test.
+    toggle_path.write_text("4")
+    request = int(wait_for(lambda: capture_path.read_text() if capture_path.read_text() != "0" else "", "reward capture after theme test"))
+    assert not (session / "test-capture").exists()
+    temp.write_bytes(b"WFF1" + struct.pack("<IIQ", 1920, 1080, request) + (fixture / "pixels.rgba").read_bytes())
+    temp.replace(session / f"frame-{pid}")
+    wait_for(lambda: hud_path.exists() and struct.unpack("<6I", hud_path.read_bytes()[4:28])[2:4] == (960, 120), "reward HUD after theme test")
     return 37
 
 
@@ -81,18 +108,50 @@ def main():
             x = 480 + player * 240 + (240 - draw.textlength(text, font=font)) / 2
             draw.text((x, 433), text, font=font, fill="white")
         (fixture / "pixels.rgba").write_bytes(image.tobytes())
+        theme_image = Image.open(root / "lib/tests/fixtures/theme-menu-header.png").convert("RGBA")
+        theme_image = theme_image.resize((1920, 1080), Image.Resampling.LANCZOS)
+        (fixture / "theme-pixels.rgba").write_bytes(theme_image.tobytes())
         env = os.environ.copy()
         for name in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]:
             env.pop(name, None)
         env["XDG_CACHE_HOME"] = str(fixture / "cache")
         env["XDG_DATA_HOME"] = str(fixture / "data")
-        command = [str(cli), "--overlay-method", "game", "--game-shortcut", "none", "--game-layer-dir", str(layer), "--game-font", str(font_path), "--overlay-theme", "legacy", "--prices", str(fixture / "prices.json"), "--filtered-items", str(fixture / "filtered.json"), "--", sys.executable, str(Path(__file__).resolve()), "--game", tmp, "two words", "-option", "literal*"]
+        env["WFFP_CLI"] = str(cli)
+        env.pop("RUST_LOG", None)
+        env["RUST_LOG_STYLE"] = "always"  # A log file should still be plain text.
+        log_path = fixture / "hud log.txt"
+        log_path.write_text("earlier run\n")
+        launcher = str(root / "scripts/wffp-hud")
+        command = [launcher, "--verbose", "--log", "hud log.txt", "--game-shortcut", "none", "--test-shortcut-trigger", "Ctrl+F8", "--game-layer-dir", str(layer), "--game-font", str(font_path), "--overlay-theme", "legacy", "--prices", str(fixture / "prices.json"), "--filtered-items", str(fixture / "filtered.json"), "--", sys.executable, str(Path(__file__).resolve()), "--game", tmp, "two words", "-option", "literal*"]
         result = subprocess.run(command, env=env, cwd=tmp, capture_output=True, text=True, timeout=45)
         assert result.returncode == 37, (result.returncode, result.stdout, result.stderr)
+        assert "game stdout is preserved" in result.stdout, result.stdout
+        assert "game stderr is preserved" in result.stderr, result.stderr
+        logs = log_path.read_text()
+        assert logs.startswith("earlier run\n"), "existing log was truncated"
+        assert "DEBUG lib::ocr" in logs and "Braton Prime Barrel" in logs, logs
+        assert "Detected reward: Braton Prime Barrel" in logs, logs
+        assert "Theme test: detected=Equinox" in logs, logs
+        assert "\x1b[" not in logs, "log contains ANSI color escapes"
+        assert "game stdout is preserved" not in logs and "game stderr is preserved" not in logs
         session = Path((fixture / "session-path").read_text())
         assert not session.exists(), "session not cleaned up"
         assert not (fixture / "data").exists(), "game mode registered a desktop portal"
-    print("Headless game service, actual OCR, shortcut toggles, argv, cleanup and exit status passed.")
+
+        # Logger setup must fail clearly before starting any game.
+        result = subprocess.run([launcher, "--log", "missing/log.txt", "--", "not-a-game"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2 and "could not open log file" in result.stderr, result.stderr
+
+        # Fatal application errors also belong in the file without --verbose.
+        error_path = fixture / "errors.log"
+        result = subprocess.run([launcher, "--log", str(error_path)], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2, result.stderr
+        assert "requires COMMAND" in error_path.read_text(), error_path.read_text()
+        assert "Configuration:" not in error_path.read_text(), "debug logs enabled by default"
+
+        result = subprocess.run([launcher, "--verbose"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2 and "Configuration:" in result.stderr, result.stderr
+    print("Headless game service, OCR, logging, shortcut toggles, argv, cleanup and exit status passed.")
     return 0
 
 

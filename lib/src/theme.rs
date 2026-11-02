@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::ops::Deref;
 use std::str::FromStr;
@@ -7,11 +6,10 @@ use std::str::FromStr;
 use image::{DynamicImage, GenericImageView, Pixel, Rgb, RgbImage};
 use log::debug;
 use palette::{FromColor, Hsl, IntoColor, RgbHue, Srgb};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 use crate::util::{
-    FILTER_BACKGROUND, FILTER_FOREGROUND, PIXEL_REWARD_LINE_HEIGHT, PIXEL_REWARD_WIDTH
+    FILTER_BACKGROUND, FILTER_FOREGROUND, PIXEL_PROFILE_LINE_X, PIXEL_PROFILE_LINE_Y,
 };
 
 fn deserialize_hex_str<'de, D: serde::de::Deserializer<'de>>(
@@ -373,8 +371,7 @@ pub fn threshold_filter_custom(
     let color = Hsl::from_color(rgb);
 
     let bh = base.hue.into_positive_degrees();
-    let h = color.hue.into_positive_degrees();
-    let h = h - threshold_h..h + threshold_h;
+    let hue_difference = (bh - color.hue.into_positive_degrees() + 180.0).rem_euclid(360.0) - 180.0;
 
     let bs = base.saturation;
     let s = color.saturation - threshold_s..color.saturation + threshold_s;
@@ -382,7 +379,7 @@ pub fn threshold_filter_custom(
     let bl = base.lightness;
     let l = color.lightness - threshold_l..color.lightness + threshold_l;
 
-    h.contains(&bh) && s.contains(&bs) && l.contains(&bl)
+    hue_difference.abs() <= threshold_h && s.contains(&bs) && l.contains(&bl)
 }
 
 pub fn color_difference(colors: (Hsl, Hsl)) -> f32 {
@@ -390,6 +387,65 @@ pub fn color_difference(colors: (Hsl, Hsl)) -> f32 {
     let rgb1 = Srgb::from_color(colors.1);
     ((rgb0.red - rgb1.red).abs() + (rgb0.green - rgb1.green).abs() + (rgb0.blue - rgb1.blue).abs())
         * 255.0
+}
+
+pub(crate) fn capture_primary(image: &DynamicImage, scale: f32) -> Option<Rgb<u8>> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let x = (PIXEL_PROFILE_LINE_X * scale) as u32;
+    let y = (PIXEL_PROFILE_LINE_Y * scale) as u32;
+    if x >= image.width() || y >= image.height() {
+        return None;
+    }
+    // The reference is the top edge of a horizontal UI line. Use its repeated
+    // interior color so resizing/anti-aliasing at that edge cannot tint the sample.
+    let mut samples = Vec::new();
+    let rows = (2.0 * scale).round().clamp(1.0, 3.0) as u32;
+    for y in y..y.saturating_add(rows).min(image.height()) {
+        for x in x.saturating_sub(1)..x.saturating_add(2).min(image.width()) {
+            let color = image.get_pixel(x, y).to_rgb();
+            // Black carries no chromaticity.
+            if color.0 != [0; 3] {
+                samples.push(color);
+            }
+        }
+    }
+    samples
+        .iter()
+        .max_by_key(|color| samples.iter().filter(|sample| sample == color).count())
+        .copied()
+}
+
+pub(crate) fn primary_color_difference(base: Hsl, color: Rgb<u8>) -> f32 {
+    let color_hsl = Hsl::from_color(Srgb::new(color[0], color[1], color[2]).into_format::<f32>());
+    let hue_difference = (base.hue.into_positive_degrees() - color_hsl.hue.into_positive_degrees()
+        + 180.0)
+        .rem_euclid(360.0)
+        - 180.0;
+    let base_is_neutral = base.saturation <= f32::EPSILON;
+    let base: Srgb = Srgb::from_color(base);
+    let base = [base.red, base.green, base.blue];
+    let max_base = base.iter().copied().fold(0.0, f32::max).max(f32::EPSILON);
+    let max_color = color.0.iter().copied().max().unwrap_or(0).max(1) as f32;
+    let rgb_difference: f32 = base
+        .iter()
+        .zip(color.0)
+        .map(|(a, b)| (a / max_base - b as f32 / max_color).abs())
+        .sum();
+    let min_color = color.0.iter().copied().min().unwrap_or(0) as f32;
+    let chroma = (max_color - min_color) / max_color;
+    // A pastel green can be closer to gray than to the original green in raw
+    // RGB ratios after HDR mapping. Retain its hue identity when chroma is
+    // meaningful, and downweight hue for nearly neutral/white text.
+    let hue_weight = (chroma / 0.2).clamp(0.0, 1.0) * 0.5;
+    rgb_difference
+        + hue_weight
+            * if base_is_neutral {
+                1.0
+            } else {
+                hue_difference.abs() / 180.0
+            }
 }
 
 impl Themes {
@@ -414,53 +470,18 @@ impl Themes {
     }
 
     pub fn detect_theme(&self, image: &DynamicImage, scale: f32) -> Option<&Theme> {
-        debug!("Detecting theme");
-        let line_height = PIXEL_REWARD_LINE_HEIGHT / 2.0 * scale;
-        let most_width = PIXEL_REWARD_WIDTH * scale;
-
-        let min_width = most_width / 4.0;
-
-        debug!("{line_height} {most_width} {min_width}");
-
-        let weights = (line_height as u32..image.height())
-            .into_par_iter()
-            .fold(
-                HashMap::new,
-                |mut weights: HashMap<Cow<'static, str>, f32>, y| {
-                    let perc = (y as f32 - line_height) / (image.height() as f32 - line_height);
-                    let total_width = min_width * perc + min_width;
-
-                    for x in 0..total_width as u32 {
-                        let closest = self.closest_from_color(
-                            image
-                                .get_pixel(x + (most_width - total_width) as u32 / 2, y)
-                                .to_rgb(),
-                        );
-
-                        *weights.entry(closest.0.name).or_insert(0.0) +=
-                            1.0 / (1.0 + closest.1).powi(4)
-                    }
-
-                    weights
-                },
-            )
-            .reduce(HashMap::new, |mut a, b| {
-                for (k, v) in b {
-                    *a.entry(k).or_insert(0.0) += v;
-                }
-
-                a
-            });
-
-        debug!("Weights: {:?}", weights);
-
-        let result = weights.iter().max_by(|a, b| a.1.total_cmp(b.1))?.0;
-
-        let result = self.iter().find(|theme| theme.name.eq(result))?;
-
-        debug!("Detected Theme: {:?}", result.name);
-
-        Some(result)
+        // Sample the UI reference line, not the scene or reward artwork. HDR changes
+        // brightness, so compare RGB proportions instead of absolute channel values.
+        let color = capture_primary(image, scale)?;
+        let theme = self.iter().min_by(|a, b| {
+            primary_color_difference(a.primary, color)
+                .total_cmp(&primary_color_difference(b.primary, color))
+        })?;
+        debug!(
+            "Detected Theme: {:?} (captured UI color: {:?})",
+            theme.name, color
+        );
+        Some(theme)
     }
 }
 
@@ -539,21 +560,142 @@ impl Deref for Themes {
         &self.0
     }
 }
-// 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hue_threshold_wraps_at_red() {
+        let base = Hsl::new_srgb_const(RgbHue::new(359.0), 1.0, 0.5);
+        let near: Srgb<u8> =
+            Srgb::from_color(Hsl::new_srgb_const(RgbHue::new(1.0), 1.0, 0.5)).into_format();
+        let far: Srgb<u8> =
+            Srgb::from_color(Hsl::new_srgb_const(RgbHue::new(20.0), 1.0, 0.5)).into_format();
+        assert!(threshold_filter_custom(
+            base,
+            Rgb([near.red, near.green, near.blue]),
+            4.0,
+            0.1,
+            0.1
+        ));
+        assert!(!threshold_filter_custom(
+            base,
+            Rgb([far.red, far.green, far.blue]),
+            4.0,
+            0.1,
+            0.1
+        ));
+    }
+
+    #[test]
+    fn pastel_pom2_does_not_turn_into_a_neutral_theme() {
+        let mut image = RgbImage::new(1920, 1080);
+        for y in 85..88 {
+            for x in 104..107 {
+                image.put_pixel(x, y, Rgb([197, 255, 218]));
+            }
+        }
+        assert_eq!(
+            DEFAULT_THEMES
+                .detect_theme(&image.into(), 1.0)
+                .unwrap()
+                .name,
+            "Pom2"
+        );
+    }
+
+    #[test]
+    fn detects_primary_colors_despite_exposure_and_scene_colors() {
+        for theme in DEFAULT_THEMES.iter() {
+            // Several themes have identical white primaries and cannot be
+            // distinguished using this reference alone.
+            if theme.primary.lightness == 1.0 {
+                continue;
+            }
+            let rgb: Srgb = Srgb::from_color(theme.primary);
+            let channels = [rgb.red, rgb.green, rgb.blue];
+            let peak = channels.iter().copied().fold(0.0, f32::max);
+            for brightness in [0.5, 1.0] {
+                let color = Rgb(channels.map(|c| (255.0 * brightness * c / peak).round() as u8));
+                // Unrelated bright scene pixels must not determine the theme.
+                let mut image = RgbImage::from_pixel(1920, 1080, Rgb([255; 3]));
+                for y in 85..88 {
+                    for x in 104..107 {
+                        image.put_pixel(x, y, color);
+                    }
+                }
+                image.put_pixel(105, 85, Rgb([100; 3])); // anti-aliased edge
+                let image = DynamicImage::ImageRgb8(image);
+                let detected = DEFAULT_THEMES.detect_theme(&image, 1.0).unwrap();
+                assert_eq!(detected.name, theme.name, "color: {color:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn detects_equinox_from_captured_hdr_color_at_different_scales() {
+        for (width, height, scale) in [
+            (1920, 1080, 1.0),
+            (3440, 1440, 4.0 / 3.0),
+            (3840, 2160, 1.6),
+        ] {
+            let mut image = RgbImage::new(width, height);
+            image.put_pixel(
+                (105.0 * scale) as u32,
+                (85.0 * scale) as u32,
+                Rgb([238, 241, 252]),
+            );
+            assert_eq!(
+                DEFAULT_THEMES
+                    .detect_theme(&image.into(), scale)
+                    .unwrap()
+                    .name,
+                "Equinox"
+            );
+        }
+    }
+
+    #[test]
+    fn does_not_sample_the_white_resampling_fringe_below_the_reference_line() {
+        let mut image = RgbImage::new(1920, 1080);
+        for x in 104..107 {
+            image.put_pixel(x, 85, Rgb([235, 239, 251]));
+            image.put_pixel(x, 86, Rgb([233, 236, 247]));
+            image.put_pixel(x, 87, Rgb([255; 3]));
+        }
+        assert_eq!(
+            DEFAULT_THEMES
+                .detect_theme(&image.into(), 1.0)
+                .unwrap()
+                .name,
+            "Equinox"
+        );
+    }
+
+    #[test]
+    fn missing_reference_or_invalid_scale_does_not_detect_a_theme() {
+        let image = DynamicImage::ImageRgb8(RgbImage::new(1920, 1080));
+        for scale in [1.0, 0.0, -1.0, f32::NAN, f32::INFINITY, 100.0] {
+            assert!(DEFAULT_THEMES.detect_theme(&image, scale).is_none());
+        }
+    }
+}
+//
 // pub fn auto_theme(name: impl ToString, image: &DynamicImage) -> crate::Result<Theme> {
 //     let scale = crate::util::get_scale(image)?;
 //     let x = crate::util::PIXEL_PROFILE_LINE_X * scale;
 //     let y = crate::util::PIXEL_PROFILE_LINE_Y * scale;
-// 
+//
 //     let color = image.get_pixel(x as u32, y as u32).to_rgb();
 //     let rgb = Srgb::from_components((
 //         color.0[0] as f32 / 255.0,
 //         color.0[1] as f32 / 255.0,
 //         color.0[2] as f32 / 255.0,
 //     ));
-// 
+//
 //     let color = Hsl::from_color(rgb);
-// 
+//
 //     Ok(Theme {
 //         name: name.to_string().into(),
 //         primary: color,

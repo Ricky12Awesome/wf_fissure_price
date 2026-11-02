@@ -15,7 +15,7 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, bail, ensure};
 use bin::args::{ArgDetectionMethod, Args};
 use bin::overlay::OverlayAnchor;
-use image::{DynamicImage, Rgba, RgbaImage};
+use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use lib::theme::DEFAULT_THEMES;
 use lib::wfinfo::Items;
 use log::{error, info, warn};
@@ -29,6 +29,24 @@ const MAX_PIXELS: u64 = 33_177_600; // 8K, with bounded allocations on both side
 struct Frame {
     image: DynamicImage,
     request: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureKind {
+    Rewards,
+    ThemeTest,
+}
+
+fn capture_kind(dir: &Path, request: u64) -> CaptureKind {
+    if fs::read_to_string(dir.join("test-capture"))
+        .ok()
+        .and_then(|s| s.parse().ok())
+        == Some(request)
+    {
+        CaptureKind::ThemeTest
+    } else {
+        CaptureKind::Rewards
+    }
 }
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
@@ -61,7 +79,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 fn request_capture(dir: &Path, sequence: &AtomicU64) -> anyhow::Result<u64> {
+    request_capture_kind(dir, sequence, CaptureKind::Rewards)
+}
+
+fn request_capture_kind(
+    dir: &Path,
+    sequence: &AtomicU64,
+    kind: CaptureKind,
+) -> anyhow::Result<u64> {
     let n = sequence.fetch_add(1, Ordering::SeqCst) + 1;
+    clear_huds(dir);
+    if kind == CaptureKind::ThemeTest {
+        atomic_write(&dir.join("test-capture"), n.to_string().as_bytes())?;
+    } else {
+        let _ = fs::remove_file(dir.join("test-capture"));
+    }
     atomic_write(&dir.join("capture"), n.to_string().as_bytes())?;
     Ok(n)
 }
@@ -75,6 +107,10 @@ fn clear_huds(dir: &Path) {
     }
 }
 fn toggle(dir: &Path, sequence: &AtomicU64) -> anyhow::Result<()> {
+    toggle_kind(dir, sequence, CaptureKind::Rewards)
+}
+
+fn toggle_kind(dir: &Path, sequence: &AtomicU64, kind: CaptureKind) -> anyhow::Result<()> {
     let visible = fs::read_dir(dir)?
         .flatten()
         .any(|e| e.file_name().to_string_lossy().starts_with("hud-"));
@@ -82,15 +118,15 @@ fn toggle(dir: &Path, sequence: &AtomicU64) -> anyhow::Result<()> {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .is_some_and(|n| n != 0);
-    clear_huds(dir);
-    // Invalidate any OCR already in flight, even when closing.
-    let n = sequence.fetch_add(1, Ordering::SeqCst) + 1;
-    let value = if visible || pending {
-        "0".to_owned()
+    if (visible || pending) && capture_kind(dir, sequence.load(Ordering::SeqCst)) == kind {
+        // Invalidate any OCR already in flight, even when closing.
+        sequence.fetch_add(1, Ordering::SeqCst);
+        clear_huds(dir);
+        let _ = fs::remove_file(dir.join("test-capture"));
+        atomic_write(&dir.join("capture"), b"0")?;
     } else {
-        n.to_string()
-    };
-    atomic_write(&dir.join("capture"), value.as_bytes())?;
+        request_capture_kind(dir, sequence, kind)?;
+    }
     Ok(())
 }
 fn find_layer(args: &Args) -> anyhow::Result<PathBuf> {
@@ -354,6 +390,12 @@ fn render_hud(
             );
         }
     }
+    Ok(Some(encode_hud(panel, (fw, fh), args, scale)))
+}
+
+fn encode_hud(panel: RgbaImage, frame: (u32, u32), args: &Args, scale: f32) -> Vec<u8> {
+    let (width, height) = panel.dimensions();
+    let (fw, fh) = frame;
     let margin = if args.overlay.scale_margin {
         args.overlay.margin.scale(scale)
     } else {
@@ -365,7 +407,77 @@ fn render_hud(
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     bytes.extend_from_slice(panel.as_raw());
-    Ok(Some(bytes))
+    bytes
+}
+
+fn render_test_hud(frame: &Frame, args: &Args, font: &FontArc) -> anyhow::Result<Option<Vec<u8>>> {
+    let ui_scale = lib::util::get_scale(&frame.image)? * args.game_ui_scale;
+    let scale = args.overlay.scale.unwrap_or(ui_scale);
+    ensure!(
+        scale.is_finite() && scale > 0.0 && scale <= 12.0,
+        "invalid HUD scale"
+    );
+    let lines = match lib::ocr::detect_header_theme(&frame.image, ui_scale) {
+        Ok(report) => {
+            let name = report.theme.as_deref().unwrap_or("Unknown");
+            info!(
+                "Theme test: detected={name}, OCR={:?}, distance={}",
+                report.text, report.distance
+            );
+            vec![
+                "Theme / OCR test".to_string(),
+                format!("Detected theme: {name}"),
+                format!(
+                    "OCR: {}",
+                    if report.text.is_empty() {
+                        "(no text)"
+                    } else {
+                        &report.text
+                    }
+                ),
+                if report.theme.is_some() {
+                    format!("Menu header recognized (distance {})", report.distance)
+                } else {
+                    "Open Customize UI Theme / Theme to test detection".to_string()
+                },
+            ]
+        }
+        Err(error) => {
+            warn!("Theme test OCR failed: {error}");
+            vec![
+                "Theme / OCR test".into(),
+                "Detected theme: Unknown".into(),
+                format!("OCR error: {error}"),
+            ]
+        }
+    };
+    let (fw, fh) = frame.image.dimensions();
+    let width = ((760.0 * scale).round() as u32).clamp(1, fw);
+    let height = ((170.0 * scale).round() as u32).clamp(1, fh);
+    ensure!(
+        u64::from(width) * u64::from(height) <= 4_194_304,
+        "HUD exceeds 4 megapixels; reduce --overlay-scale"
+    );
+    let mut panel = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 210]));
+    let close = format!("Press {} again to close", args.test_shortcut_trigger);
+    for (row, line) in lines.iter().chain(std::iter::once(&close)).enumerate() {
+        let size = (21.0 * scale)
+            .min((width as f32 - 24.0 * scale).max(1.0) / text_width(font, line, 1.0).max(0.001));
+        draw_text(
+            &mut panel,
+            font,
+            line,
+            12.0 * scale,
+            (10.0 + row as f32 * 29.0) * scale,
+            size,
+            if row == 0 {
+                [160, 220, 255]
+            } else {
+                [255, 255, 255]
+            },
+        );
+    }
+    Ok(Some(encode_hud(panel, (fw, fh), args, scale)))
 }
 
 async fn start_portal(
@@ -374,19 +486,42 @@ async fn start_portal(
     args: &Args,
 ) -> anyhow::Result<()> {
     super::portal::init().await?;
-    let (session, sequence, trigger, id) = (
+    let (session, sequence, trigger, test_trigger, id) = (
         session.to_owned(),
         sequence.clone(),
         args.shortcut.trigger.clone(),
+        args.test_shortcut_trigger.clone(),
         args.shortcut.id.clone(),
     );
     tokio::spawn(async move {
-        let settings = bin::ShortcutSettings {
-            id: &id,
-            preferred_trigger: &trigger,
-        };
-        if let Err(e) = bin::portal_shortcut(settings, || {
-            if let Err(e) = toggle(&session, &sequence) {
+        let test_id = format!("{id}_theme_test");
+        let settings = [
+            (
+                bin::ShortcutSettings {
+                    id: &id,
+                    preferred_trigger: &trigger,
+                },
+                "Capture Warframe rewards",
+            ),
+            (
+                bin::ShortcutSettings {
+                    id: &test_id,
+                    preferred_trigger: &test_trigger,
+                },
+                "Test Warframe theme and header OCR",
+            ),
+        ];
+        if let Err(e) = bin::portal_shortcuts(&settings, |activated| {
+            let kind = if activated == test_id {
+                CaptureKind::ThemeTest
+            } else {
+                CaptureKind::Rewards
+            };
+            let result = match kind {
+                CaptureKind::Rewards => toggle(&session, &sequence),
+                CaptureKind::ThemeTest => toggle_kind(&session, &sequence, kind),
+            };
+            if let Err(e) = result {
                 error!("{e:#}");
             }
         })
@@ -401,7 +536,7 @@ async fn start_portal(
 pub async fn run(args: Args) -> anyhow::Result<()> {
     ensure!(
         !args.command.is_empty(),
-        "--overlay-method game requires -- COMMAND [ARGS...]"
+        "--overlay-method game requires COMMAND [ARGS...]"
     );
     ensure!(
         args.image.is_none() && args.output.is_none(),
@@ -429,9 +564,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         start_portal(&session, &sequence, &args).await?;
         portal_started = true;
     }
-    // A missing EE.log does not disable manual capture or delay launching the game.
+    // The launcher may remove/recreate EE.log while starting the game. Watch its
+    // directory even when the log itself is temporarily absent.
     let log = bin::watcher::get_default_ee_log_path();
-    if log.exists() {
+    if log.parent().is_some_and(Path::is_dir) {
         let (session, sequence) = (session.clone(), sequence.clone());
         std::thread::spawn(move || {
             let capture_dir = session.clone();
@@ -465,12 +601,19 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
     let mut child = tokio::process::Command::new(&args.command[0]);
     child.kill_on_drop(true);
+    if let Some(path) = &args.log {
+        // Proton may redirect stderr again; the layer appends its own messages
+        // directly to this absolute path, independent of the game's working directory.
+        child.env("WFFP_LOG_FILE", std::env::current_dir()?.join(path));
+    }
     child
         .args(&args.command[1..])
         .env("WFFP_HUD", "1")
         .env("WFFP_SESSION", &session)
         .env("WFFP_GAME_SHORTCUT", shortcut)
         .env("WFFP_HOTKEY", &args.shortcut.trigger)
+        .env("WFFP_TEST_HOTKEY", &args.test_shortcut_trigger)
+        .env("WFFP_GAME_COLOR_SPACE", &args.game_color_space)
         .env("VK_INSTANCE_LAYERS", layers)
         .env("VK_LAYER_PATH", prepend_path(&layer, "VK_LAYER_PATH")?)
         .env(
@@ -514,7 +657,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             }
             _ = interval.tick() => {
                 if !attached && !warned && start.elapsed() > Duration::from_secs(20) {
-                    warn!("No Vulkan swapchain attached yet. Check the game's Vulkan layer log and 32/64-bit installation; OpenGL and native Windows graphics are not supported."); warned=true;
+                    warn!("No supported Vulkan swapchain attached yet; the game's launcher may still be open. If the game is running, check the Vulkan layer log for swapchain rejection details or installation problems."); warned=true;
                 }
                 for entry in fs::read_dir(&session)?.flatten() {
                     let path = entry.path(); let name = entry.file_name(); let name = name.to_string_lossy();
@@ -523,9 +666,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                         start_portal(&session,&sequence,&args).await?;
                         portal_started=true;
                     }
-                    if name.starts_with("toggle-") && !name.contains('.') {
+                    if (name.starts_with("toggle-") || name.starts_with("test-toggle-")) && !name.contains('.') {
                         let value = fs::read_to_string(&path)?;
-                        if toggles.get(&path) != Some(&value) { toggles.insert(path.clone(),value); toggle(&session,&sequence)?; }
+                        if toggles.get(&path) != Some(&value) {
+                            toggles.insert(path.clone(),value);
+                            let kind = if name.starts_with("test-toggle-") { CaptureKind::ThemeTest } else { CaptureKind::Rewards };
+                            toggle_kind(&session,&sequence,kind)?;
+                        }
                     }
                     if let Some(pid) = name.strip_prefix("frame-").filter(|s| s.chars().all(|c| c.is_ascii_digit())) {
                         let modified=entry.metadata()?.modified()?;
@@ -539,8 +686,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                         };
                         if frame.request != sequence.load(Ordering::SeqCst) { continue; }
                         let (args,items,font,pid)=(args.clone(),items.clone(),font.clone(),pid.to_owned());
+                        let kind = capture_kind(&session, frame.request);
                         jobs.spawn_blocking(move || {
-                            let bytes=render_hud(&frame,&args,&items,&font);
+                            let bytes=match kind {
+                                CaptureKind::Rewards => render_hud(&frame,&args,&items,&font),
+                                CaptureKind::ThemeTest => render_test_hud(&frame,&args,&font),
+                            };
                             (pid,frame.request,bytes)
                         });
                     }
@@ -561,6 +712,89 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nidus_hdr_secondary_color_is_used_for_reward_ocr() {
+        let mut image = image::load_from_memory(include_bytes!(
+            "../../lib/tests/fixtures/nidus-hdr-header.png"
+        ))
+        .unwrap()
+        .to_rgba8();
+        let args = <Args as clap::Parser>::parse_from(["wffp-cli"]);
+        let font = load_font(&args).unwrap();
+        let scale = image.height() as f32 / 1080.0;
+        for player in 0..4 {
+            let text = "Braton Prime Barrel";
+            let size = 24.0 * scale;
+            let column = 240.0 * scale;
+            let x = (image.width() as f32 - 960.0 * scale) / 2.0
+                + player as f32 * column
+                + (column - text_width(&font, text, size)) / 2.0;
+            let color = if player % 2 == 0 {
+                [140, 30, 93]
+            } else {
+                [244, 59, 88]
+            };
+            draw_text(&mut image, &font, text, x, 430.0 * scale, size, color);
+        }
+        let (names, theme) =
+            lib::ocr::reward_image_to_reward_names_scaled(image.into(), None, None, scale).unwrap();
+        assert_eq!(theme.name, "Nidus");
+        assert_eq!(names, ["Braton Prime Barrel"; 4]);
+    }
+
+    #[test]
+    fn theme_test_switches_modes_and_cancels_pending_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let sequence = AtomicU64::new(0);
+        toggle(dir.path(), &sequence).unwrap();
+        let reward_request = sequence.load(Ordering::SeqCst);
+        toggle_kind(dir.path(), &sequence, CaptureKind::ThemeTest).unwrap();
+        let test_request = sequence.load(Ordering::SeqCst);
+        assert!(test_request > reward_request);
+        assert!(capture_kind(dir.path(), reward_request) == CaptureKind::Rewards);
+        assert!(capture_kind(dir.path(), test_request) == CaptureKind::ThemeTest);
+        fs::write(dir.path().join("hud-1"), b"test overlay").unwrap();
+        toggle_kind(dir.path(), &sequence, CaptureKind::ThemeTest).unwrap();
+        assert!(sequence.load(Ordering::SeqCst) > test_request);
+        assert!(!dir.path().join("hud-1").exists());
+        assert_eq!(fs::read_to_string(dir.path().join("capture")).unwrap(), "0");
+        toggle_kind(dir.path(), &sequence, CaptureKind::ThemeTest).unwrap();
+        toggle(dir.path(), &sequence).unwrap();
+        assert!(capture_kind(dir.path(), sequence.load(Ordering::SeqCst)) == CaptureKind::Rewards);
+        assert!(!dir.path().join("test-capture").exists());
+        assert_ne!(fs::read_to_string(dir.path().join("capture")).unwrap(), "0");
+    }
+
+    #[test]
+    fn theme_test_overlay_displays_the_detected_theme() {
+        let image = image::load_from_memory(include_bytes!(
+            "../../lib/tests/fixtures/theme-menu-header.png"
+        ))
+        .unwrap();
+        let args = <Args as clap::Parser>::parse_from([
+            "wffp-cli",
+            "--overlay-method",
+            "game",
+            "--overlay-theme",
+            "grineer",
+        ]);
+        let font = load_font(&args).unwrap();
+        let hud = render_test_hud(&Frame { image, request: 1 }, &args, &font)
+            .unwrap()
+            .unwrap();
+        let (width, height) = (u32_at(&hud, 12), u32_at(&hud, 16));
+        assert_eq!(&hud[..4], b"WFH1");
+        assert_eq!(hud.len(), 28 + width as usize * height as usize * 4);
+        let mut panel: DynamicImage = RgbaImage::from_raw(width, height, hud[28..].to_vec())
+            .unwrap()
+            .into();
+        panel.invert();
+        let text = lib::ocr::image_to_string(&panel).unwrap();
+        assert!(text.contains("Detected theme: Equinox"), "{text}");
+        assert!(text.contains("F8"), "{text}");
+    }
+
     #[test]
     fn actual_ocr_produces_hud_at_render_and_ui_scales() {
         let _ = env_logger::builder().is_test(true).try_init();

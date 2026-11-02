@@ -222,6 +222,20 @@ impl Items {
     }
 
     pub fn find_item(&self, item_name: &str) -> Option<Item> {
+        fn strip_quantity_prefix(name: &str) -> &str {
+            let name = name.trim_start();
+            let count_len = name.bytes().take_while(u8::is_ascii_digit).count();
+            let (count, rest) = name.split_at(count_len);
+            if !count.bytes().any(|digit| digit != b'0') {
+                return name;
+            }
+            let rest = rest.trim_start();
+            match rest.chars().next() {
+                Some(marker @ ('x' | 'X' | '×')) => rest[marker.len_utf8()..].trim_start(),
+                _ => name,
+            }
+        }
+
         fn normalize(name: &str) -> String {
             name.chars()
                 .filter(char::is_ascii_alphanumeric)
@@ -229,7 +243,7 @@ impl Items {
                 .collect()
         }
 
-        let item_name = normalize(item_name);
+        let item_name = normalize(strip_quantity_prefix(item_name));
         if item_name.is_empty() {
             return None;
         }
@@ -329,6 +343,56 @@ impl WfInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalog(names: &[&str]) -> Items {
+        Items {
+            items: names
+                .iter()
+                .map(|name| Item::new((*name).to_owned(), None, None, false, false))
+                .collect(),
+            min_len: 0,
+            max_len: 0,
+        }
+    }
+
+    #[test]
+    fn matches_counted_forma_blueprint_quantities() {
+        let items = catalog(&["Forma Blueprint"]);
+        for name in [
+            "2 X Forma Blueprint",
+            "2X Forma Blueprint",
+            "2×Forma Blueprint",
+            " 12 x Forma Blueprint",
+        ] {
+            assert_eq!(items.find_item(name).unwrap().name, "Forma Blueprint");
+        }
+    }
+
+    #[test]
+    fn matches_regular_names_and_rejects_invalid_quantity_prefixes() {
+        let items = catalog(&["Forma Blueprint"]);
+        assert!(items.find_item("Forma Blueprint").is_some());
+        for name in [
+            "0 X Forma Blueprint",
+            "00×Forma Blueprint",
+            "two X Forma Blueprint",
+            "2 bananas Forma Blueprint",
+            "2 x",
+        ] {
+            assert!(
+                items.find_item(name).is_none(),
+                "unexpected match for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn counted_generic_prime_names_remain_ambiguous() {
+        let items = catalog(&["A Prime Systems", "B Prime Systems"]);
+        assert!(items.find_item("2 x Prime Systems").is_none());
+        let items = catalog(&["Braton Prime Barrel", "Braton Prime Carrel"]);
+        assert!(items.find_item("2 x Braton Prime Darrel").is_none());
+    }
 
     #[test]
     fn loads_arch_melee_parts_with_prices() {

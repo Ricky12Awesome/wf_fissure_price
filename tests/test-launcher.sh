@@ -25,7 +25,6 @@ assert_args() {
 	cat >"$tmp/expected" <<'EOF'
 <--overlay-method>
 <game>
-<-->
 <alpha>
 <two words>
 <literal* glob>
@@ -53,6 +52,54 @@ assert_args
 WFFP_CLI="$tmp/override dir/wffp-cli" PATH="$tmp/path:$PATH" "$tmp/install/scripts/wffp-hud" alpha 'two words' 'literal* glob' || fail 'override invocation failed'
 [ "$(cat "$WFFP_TEST_CLI")" = "$tmp/override dir/wffp-cli" ] || fail 'WFFP_CLI override was not selected'
 assert_args
+
+WFFP_CLI="$tmp/override dir/wffp-cli" "$tmp/install/scripts/wffp-hud" \
+	--game-shortcut portal --overlay-theme=legacy alpha --game-shortcut none '' 'two words' 'literal* glob' \
+	|| fail 'HUD options invocation failed'
+cat >"$tmp/expected" <<'EOF'
+<--overlay-method>
+<game>
+<--game-shortcut>
+<portal>
+<--overlay-theme=legacy>
+<alpha>
+<--game-shortcut>
+<none>
+<>
+<two words>
+<literal* glob>
+EOF
+cmp -s "$tmp/expected" "$WFFP_TEST_ARGS" || fail 'HUD options or game arguments changed'
+
+WFFP_CLI="$tmp/override dir/wffp-cli" "$tmp/install/scripts/wffp-hud" --game-shortcut none -- alpha --help \
+	|| fail 'explicit command separator invocation failed'
+cat >"$tmp/expected" <<'EOF'
+<--overlay-method>
+<game>
+<--game-shortcut>
+<none>
+<-->
+<alpha>
+<--help>
+EOF
+cmp -s "$tmp/expected" "$WFFP_TEST_ARGS" || fail 'explicit command separator changed'
+
+WFFP_CLI="$tmp/override dir/wffp-cli" "$tmp/install/scripts/wffp-hud" \
+	--verbose --log "$tmp/log file/wfpp.log" -- %command% --verbose --log game.log \
+	|| fail 'logging options invocation failed'
+cat >"$tmp/expected" <<EOF
+<--overlay-method>
+<game>
+<--verbose>
+<--log>
+<$tmp/log file/wfpp.log>
+<-->
+<%command%>
+<--verbose>
+<--log>
+<game.log>
+EOF
+cmp -s "$tmp/expected" "$WFFP_TEST_ARGS" || fail 'logging options or game arguments changed'
 
 WFFP_TEST_STATUS=37
 export WFFP_TEST_STATUS
