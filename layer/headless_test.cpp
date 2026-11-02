@@ -1,0 +1,255 @@
+// No display connection, surface, or window. Runs the production transfer and
+// color conversion code on real offscreen VkImages with validation enabled.
+#include "layer.cpp"
+#include <cassert>
+#include <iostream>
+
+static unsigned validation_errors = 0;
+static VKAPI_ATTR VkBool32 VKAPI_CALL validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                 VkDebugUtilsMessageTypeFlagsEXT,
+                                                 const VkDebugUtilsMessengerCallbackDataEXT *data,
+                                                 void *) {
+    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+        ++validation_errors;
+        std::cerr << data->pMessage << "\n";
+    }
+    return VK_FALSE;
+}
+static void check(VkResult r) {
+    if (r != VK_SUCCESS)
+        throw std::runtime_error("Vulkan error " + std::to_string(r));
+}
+static void expect(bool value, const char *what) {
+    if (!value)
+        throw std::runtime_error(what);
+}
+int main() try {
+    setenv("WFFP_GAME_SHORTCUT", "none", 1);
+    unsetenv("DISPLAY");
+    unsetenv("WAYLAND_DISPLAY");
+    char dir[] = "/tmp/wffp-test-XXXXXX";
+    expect(mkdtemp(dir) != nullptr, "temp dir");
+    setenv("WFFP_SESSION", dir, 1);
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_1;
+    const char *layer = "VK_LAYER_KHRONOS_validation";
+    const char *ext = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    VkDebugUtilsMessengerCreateInfoEXT debug{
+        VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    debug.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    debug.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT |
+                        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT;
+    debug.pfnUserCallback = validation;
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ci.pApplicationInfo = &app;
+    ci.enabledLayerCount = 1;
+    ci.ppEnabledLayerNames = &layer;
+    ci.enabledExtensionCount = 1;
+    ci.ppEnabledExtensionNames = &ext;
+    ci.pNext = &debug;
+    VkInstance instance;
+    check(vkCreateInstance(&ci, nullptr, &instance));
+    VkDebugUtilsMessengerEXT messenger;
+    check(reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(
+        instance, "vkCreateDebugUtilsMessengerEXT"))(instance, &debug, nullptr, &messenger));
+    uint32_t n = 0;
+    check(vkEnumeratePhysicalDevices(instance, &n, nullptr));
+    expect(n > 0, "no Vulkan device");
+    std::vector<VkPhysicalDevice> physicals(n);
+    check(vkEnumeratePhysicalDevices(instance, &n, physicals.data()));
+    VkPhysicalDevice physical = physicals[0];
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> props(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, props.data());
+    uint32_t family = 0;
+    while (family < count && !(props[family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        ++family;
+    expect(family < count, "no graphics queue");
+    float priority = 1;
+    VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qi.queueFamilyIndex = family;
+    qi.queueCount = 1;
+    qi.pQueuePriorities = &priority;
+    VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    di.queueCreateInfoCount = 1;
+    di.pQueueCreateInfos = &qi;
+    VkDevice handle;
+    check(vkCreateDevice(physical, &di, nullptr, &handle));
+    VkQueue queue;
+    vkGetDeviceQueue(handle, family, 0, &queue);
+    auto d = std::make_shared<wffp::Device>();
+    d->handle = handle;
+    d->physical = physical;
+    d->gdpa = vkGetDeviceProcAddr;
+    d->load();
+    vkGetPhysicalDeviceMemoryProperties(physical, &d->memory);
+    d->families = props;
+    wffp::Queue q{d, family};
+    const std::pair<VkFormat, VkColorSpaceKHR> cases[] = {
+        {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+        {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+        {VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+        {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+        {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+        {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT}};
+    uint64_t request = 0;
+    for (auto [format, space] : cases)
+        for (auto extent : {VkExtent2D{640, 360}, VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160}}) {
+            ++request;
+            unsigned stride = wffp::pixel_size(format);
+            size_t pixels = size_t(extent.width) * extent.height;
+            wffp::Swapchain s;
+            s.device = d;
+            s.extent = extent;
+            s.format = format;
+            s.space = space;
+            VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = format;
+            ii.extent = {extent.width, extent.height, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage image;
+            check(vkCreateImage(handle, &ii, nullptr, &image));
+            VkMemoryRequirements req;
+            vkGetImageMemoryRequirements(handle, image, &req);
+            uint32_t type = 0;
+            while (!(req.memoryTypeBits & (1u << type)))
+                ++type;
+            VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mi.allocationSize = req.size;
+            mi.memoryTypeIndex = type;
+            VkDeviceMemory memory;
+            check(vkAllocateMemory(handle, &mi, nullptr, &memory));
+            check(vkBindImageMemory(handle, image, memory, 0));
+            {
+                wffp::Transfer upload(*d);
+                upload.init(family, pixels * stride);
+                std::vector<uint8_t> original(pixels * stride, 255);
+                for (size_t i = 0; i < pixels; ++i)
+                    wffp::encode(original.data() + i * stride, {30.f, 80.f, 150.f}, format, space);
+                std::memcpy(upload.mapped, original.data(), original.size());
+                upload.begin();
+                upload.barrier(image, VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {extent.width, extent.height, 1};
+                d->CmdCopyBufferToImage(upload.cmd, upload.buffer, image,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                upload.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               VK_IMAGE_LAYOUT_GENERAL);
+                VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                VkSemaphore gate, done;
+                check(vkCreateSemaphore(handle, &si, nullptr, &gate));
+                check(vkCreateSemaphore(handle, &si, nullptr, &done));
+                upload.submit(queue, 0, nullptr, gate);
+                wffp::Hud hud;
+                hud.x = 31;
+                hud.y = 27;
+                hud.w = 96;
+                hud.h = 24;
+                hud.frame_w = extent.width;
+                hud.frame_h = extent.height;
+                hud.pixels.resize(size_t(hud.w) * hud.h * 4);
+                for (size_t i = 0; i < hud.pixels.size(); i += 4) {
+                    hud.pixels[i] = 255;
+                    hud.pixels[i + 1] = 180;
+                    hud.pixels[i + 2] = 80;
+                    hud.pixels[i + 3] = 128;
+                }
+                auto start = std::chrono::steady_clock::now();
+                wffp::process(s, image, q, queue, 1, &gate, done, hud, true, request,
+                              VK_IMAGE_LAYOUT_GENERAL);
+                std::cout << "format " << format << " " << extent.width << "x" << extent.height
+                          << " capture+blend "
+                          << std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count()
+                          << "ms\n";
+                upload.begin();
+                upload.barrier(image, VK_IMAGE_LAYOUT_GENERAL,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                d->CmdCopyImageToBuffer(upload.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        upload.buffer, 1, &region);
+                upload.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               VK_IMAGE_LAYOUT_GENERAL);
+                upload.submit(queue, 1, &done);
+                for (uint32_t y = 0; y < extent.height; ++y)
+                    for (uint32_t x = 0; x < extent.width; ++x) {
+                        size_t offset = (size_t(y) * extent.width + x) * stride;
+                        if (x >= hud.x && x < hud.x + hud.w && y >= hud.y && y < hud.y + hud.h) {
+                            auto before = wffp::decode(original.data() + offset, format, space);
+                            auto after = wffp::decode(upload.mapped + offset, format, space);
+                            for (int k = 0; k < 3; ++k) {
+                                float expected =
+                                    before[k] * (1 - 128.f / 255) +
+                                    wffp::linear(hud.pixels[k] / 255.f) * 203.f * (128.f / 255);
+                                expect(std::abs(after[k] - expected) < 2.f,
+                                       "linear light blend mismatch");
+                            }
+                        } else
+                            expect(!std::memcmp(original.data() + offset, upload.mapped + offset,
+                                                stride),
+                                   "pixels outside HUD changed");
+                    }
+                std::ifstream capture(wffp::pidfile("frame"), std::ios::binary);
+                std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(capture)), {});
+                expect(bytes.size() == 20 + pixels * 4, "frame message size");
+                expect(!std::memcmp(bytes.data(), "WFF1", 4), "frame magic");
+                std::vector<uint8_t> expected(pixels * 4);
+                wffp::to_sdr(original.data(), expected.data(), pixels, format, space, 203);
+                expect(!std::memcmp(bytes.data() + 20, expected.data(), expected.size()),
+                       "capture contains HUD pixels");
+                // Exercise rectangle-only path and semaphore reuse without a capture.
+                wffp::process(s, image, q, queue, 0, nullptr, done, hud, false, request,
+                              VK_IMAGE_LAYOUT_GENERAL);
+                VkSubmitInfo consume{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                consume.waitSemaphoreCount = 1;
+                consume.pWaitSemaphores = &done;
+                consume.pWaitDstStageMask = &stage;
+                check(vkQueueSubmit(queue, 1, &consume, VK_NULL_HANDLE));
+                check(vkQueueWaitIdle(queue));
+                // Exercise the CPU fallback without creating a display or surface.
+                auto flags = d->families[family].queueFlags;
+                d->families[family].queueFlags &= ~VK_QUEUE_COMPUTE_BIT;
+                wffp::process(s, image, q, queue, 0, nullptr, done, hud, false, request,
+                              VK_IMAGE_LAYOUT_GENERAL);
+                check(vkQueueSubmit(queue, 1, &consume, VK_NULL_HANDLE));
+                check(vkQueueWaitIdle(queue));
+                d->families[family].queueFlags = flags;
+                vkDestroySemaphore(handle, gate, nullptr);
+                vkDestroySemaphore(handle, done, nullptr);
+            }
+            vkDestroyImage(handle, image, nullptr);
+            vkFreeMemory(handle, memory, nullptr);
+        }
+    // Independent transfer-function and scRGB range checks, beyond round-trips.
+    expect(std::abs(wffp::pq_decode(.5080784f) - 100.f) < .1f, "PQ reference 100 nits");
+    uint8_t fp[8] = {};
+    wffp::encode(fp, {-8.f, 400.f, 1000.f}, VK_FORMAT_R16G16B16A16_SFLOAT,
+                 VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+    auto decoded =
+        wffp::decode(fp, VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+    expect(std::abs(decoded[0] + 8) < .1f && decoded[2] > 999, "scRGB range lost");
+    d->destroy_compositor();
+    vkDestroyDevice(handle, nullptr);
+    reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(
+        instance, "vkDestroyDebugUtilsMessengerEXT"))(instance, messenger, nullptr);
+    vkDestroyInstance(instance, nullptr);
+    wffp::fs::remove_all(dir);
+    expect(validation_errors == 0, "Vulkan validation errors");
+    std::cout << "All offscreen capture, SDR/HDR compositing, resize, and synchronization checks "
+                 "passed.\n";
+} catch (const std::exception &e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+}

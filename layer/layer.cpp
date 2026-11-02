@@ -1,0 +1,894 @@
+#define VK_USE_PLATFORM_WAYLAND_KHR
+#include "pixels.hpp"
+#include <X11/Xlib.h>
+#include <X11/keysym.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+#include <vulkan/vk_layer.h>
+#include "composite.hpp"
+
+namespace wffp {
+namespace fs = std::filesystem;
+struct VulkanError : std::runtime_error {
+    VkResult result;
+    explicit VulkanError(VkResult r)
+        : std::runtime_error("Vulkan transfer failed: " + std::to_string(r)), result(r) {}
+};
+struct Instance {
+    VkInstance handle{};
+    PFN_vkGetInstanceProcAddr gipa{};
+    PFN_vkGetPhysicalDeviceMemoryProperties memory{};
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties queues{};
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR caps{};
+};
+#define DEVICE_FUNCTIONS(X)                                                                        \
+    X(DestroyDevice)                                                                               \
+    X(GetDeviceQueue) X(GetDeviceQueue2) X(CreateSwapchainKHR) X(DestroySwapchainKHR)              \
+        X(GetSwapchainImagesKHR) X(QueuePresentKHR) X(CreateBuffer) X(DestroyBuffer)               \
+            X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindBufferMemory)     \
+                X(MapMemory) X(UnmapMemory) X(CreateCommandPool) X(DestroyCommandPool)             \
+                    X(AllocateCommandBuffers) X(ResetCommandPool) X(BeginCommandBuffer)            \
+                        X(EndCommandBuffer) X(CreateFence) X(DestroyFence) X(ResetFences)          \
+                            X(WaitForFences) X(CreateSemaphore) X(DestroySemaphore) X(QueueSubmit) \
+                                X(DeviceWaitIdle) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer)    \
+                                    X(CmdCopyBufferToImage) X(CreateDescriptorSetLayout)           \
+                                        X(DestroyDescriptorSetLayout) X(CreatePipelineLayout)      \
+                                            X(DestroyPipelineLayout) X(CreateShaderModule)         \
+                                                X(DestroyShaderModule) X(CreateComputePipelines)   \
+                                                    X(DestroyPipeline) X(CreateDescriptorPool)     \
+                                                        X(DestroyDescriptorPool)                   \
+                                                            X(AllocateDescriptorSets)              \
+                                                                X(UpdateDescriptorSets)            \
+                                                                    X(CmdBindPipeline)             \
+                                                                        X(CmdBindDescriptorSets)   \
+                                                                            X(CmdPushConstants)    \
+                                                                                X(CmdDispatch)
+struct Device {
+    VkDevice handle{};
+    VkPhysicalDevice physical{};
+    std::shared_ptr<Instance> instance;
+    PFN_vkGetDeviceProcAddr gdpa{};
+    PFN_vkSetDeviceLoaderData loader_data{};
+    VkPhysicalDeviceMemoryProperties memory{};
+    std::vector<VkQueueFamilyProperties> families;
+#define FIELD(n) PFN_vk##n n{};
+    DEVICE_FUNCTIONS(FIELD)
+#undef FIELD
+    VkDescriptorSetLayout descriptor_layout{};
+    VkPipelineLayout pipeline_layout{};
+    VkPipeline pipeline{};
+    void destroy_compositor() {
+        if (pipeline)
+            DestroyPipeline(handle, pipeline, nullptr);
+        if (pipeline_layout)
+            DestroyPipelineLayout(handle, pipeline_layout, nullptr);
+        if (descriptor_layout)
+            DestroyDescriptorSetLayout(handle, descriptor_layout, nullptr);
+        pipeline = {};
+        pipeline_layout = {};
+        descriptor_layout = {};
+    }
+    void create_compositor() {
+        if (pipeline)
+            return;
+        destroy_compositor();
+        auto check = [](VkResult r) {
+            if (r != VK_SUCCESS)
+                throw VulkanError(r);
+        };
+        VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                             VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        di.bindingCount = 1;
+        di.pBindings = &binding;
+        check(CreateDescriptorSetLayout(handle, &di, nullptr, &descriptor_layout));
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
+        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        li.setLayoutCount = 1;
+        li.pSetLayouts = &descriptor_layout;
+        li.pushConstantRangeCount = 1;
+        li.pPushConstantRanges = &range;
+        check(CreatePipelineLayout(handle, &li, nullptr, &pipeline_layout));
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = sizeof(wffp_composite);
+        mi.pCode = wffp_composite;
+        VkShaderModule module{};
+        check(CreateShaderModule(handle, &mi, nullptr, &module));
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    nullptr,
+                    0,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    module,
+                    "main",
+                    nullptr};
+        ci.layout = pipeline_layout;
+        auto result = CreateComputePipelines(handle, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+        DestroyShaderModule(handle, module, nullptr);
+        check(result);
+    }
+    void load() {
+#define LOAD(n) n = reinterpret_cast<PFN_vk##n>(gdpa(handle, "vk" #n));
+        DEVICE_FUNCTIONS(LOAD)
+#undef LOAD
+    }
+};
+struct Queue {
+    std::shared_ptr<Device> device;
+    uint32_t family;
+    bool protected_queue = false;
+};
+struct Swapchain {
+    std::shared_ptr<Device> device;
+    VkSwapchainKHR handle{};
+    VkExtent2D extent{};
+    VkFormat format{};
+    VkColorSpaceKHR space{};
+    std::vector<VkImage> images;
+    std::vector<VkSemaphore> ready;
+    uint64_t last_capture = 0;
+    bool enabled = false;
+    bool wayland = false;
+};
+std::mutex mutex;
+std::map<void *, std::shared_ptr<Instance>> instances;
+std::map<VkDevice, std::shared_ptr<Device>> devices;
+std::map<VkQueue, Queue> queues;
+std::map<VkSwapchainKHR, std::shared_ptr<Swapchain>> swaps;
+std::map<VkSurfaceKHR, bool> wayland_surfaces;
+void *dispatch_key(void *h) { return *reinterpret_cast<void **>(h); }
+std::string session() {
+    const char *s = getenv("WFFP_SESSION");
+    return s ? s : "";
+}
+std::string file(const std::string &name) { return session() + "/" + name; }
+std::string pidfile(const std::string &name) { return file(name + "-" + std::to_string(getpid())); }
+void log(const char *s) { std::fprintf(stderr, "wffp-hud: %s\n", s); }
+uint64_t read_counter(const std::string &path) {
+    uint64_t n = 0;
+    std::ifstream(path) >> n;
+    return n;
+}
+void atomic_write(const std::string &path, const void *bytes, size_t size) {
+    auto temp = path + ".tmp-" + std::to_string(getpid());
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out.write(static_cast<const char *>(bytes), size);
+        if (!out)
+            return;
+    }
+    std::rename(temp.c_str(), path.c_str());
+}
+void counter(const std::string &path, uint64_t value) {
+    auto s = std::to_string(value);
+    atomic_write(path, s.data(), s.size());
+}
+struct Hud {
+    uint32_t x = 0, y = 0, w = 0, h = 0, frame_w = 0, frame_h = 0;
+    std::vector<uint8_t> pixels;
+};
+// Fixed little-endian wire format, independent of the game's pointer width.
+uint32_t le32(const uint8_t *p) {
+    return p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+void put32(std::vector<uint8_t> &v, uint32_t n) {
+    for (int i = 0; i < 4; ++i)
+        v.push_back(n >> (8 * i));
+}
+Hud read_hud(VkExtent2D extent) {
+    Hud hud;
+    std::ifstream in(pidfile("hud"), std::ios::binary);
+    uint8_t header[28];
+    if (!in.read(reinterpret_cast<char *>(header), 28) || std::memcmp(header, "WFH1", 4))
+        return hud;
+    hud.x = le32(header + 4);
+    hud.y = le32(header + 8);
+    hud.w = le32(header + 12);
+    hud.h = le32(header + 16);
+    hud.frame_w = le32(header + 20);
+    hud.frame_h = le32(header + 24);
+    if (!hud.w || !hud.h || hud.frame_w != extent.width || hud.frame_h != extent.height ||
+        hud.x >= extent.width || hud.y >= extent.height || hud.w > extent.width - hud.x ||
+        hud.h > extent.height - hud.y || uint64_t(hud.w) * hud.h > 4194304)
+        return Hud{};
+    hud.pixels.resize(size_t(hud.w) * hud.h * 4);
+    if (!in.read(reinterpret_cast<char *>(hud.pixels.data()), hud.pixels.size()))
+        return Hud{};
+    return hud;
+}
+void write_frame(Swapchain &s, const uint8_t *data, uint64_t request, float white) {
+    std::vector<uint8_t> out;
+    out.reserve(24 + size_t(s.extent.width) * s.extent.height * 4);
+    for (char c : std::string("WFF1"))
+        out.push_back(c);
+    put32(out, s.extent.width);
+    put32(out, s.extent.height);
+    put32(out, uint32_t(request));
+    put32(out, uint32_t(request >> 32));
+    out.resize(20 + size_t(s.extent.width) * s.extent.height * 4);
+    to_sdr(data, out.data() + 20, size_t(s.extent.width) * s.extent.height, s.format, s.space,
+           white);
+    atomic_write(pidfile("frame"), out.data(), out.size());
+}
+// XQueryKeymap observes keys without grabs or windows, including Proton's Xwayland window.
+// Native Wayland uses the CLI's portal shortcut instead.
+class Keyboard {
+    Display *display = nullptr;
+    KeyCode key = 0;
+    unsigned modifiers = 0;
+    bool down = false;
+    std::chrono::steady_clock::time_point last{};
+
+  public:
+    ~Keyboard() {
+        if (display)
+            XCloseDisplay(display);
+    }
+    void poll() {
+        if (const char *method = getenv("WFFP_GAME_SHORTCUT");
+            method && std::string(method) != "x11")
+            return;
+        auto now = std::chrono::steady_clock::now();
+        if (now - last < std::chrono::milliseconds(16))
+            return;
+        last = now;
+        static bool initialized = false;
+        if (!initialized) {
+            initialized = true;
+            if (!getenv("DISPLAY"))
+                return;
+            display = XOpenDisplay(nullptr);
+            if (!display) {
+                log("X11 shortcut unavailable; use --game-shortcut portal");
+                return;
+            }
+            std::string trigger = getenv("WFFP_HOTKEY") ? getenv("WFFP_HOTKEY") : "Home";
+            size_t pos;
+            while ((pos = trigger.find('+')) != std::string::npos) {
+                auto mod = trigger.substr(0, pos);
+                trigger.erase(0, pos + 1);
+                if (mod == "Ctrl" || mod == "Control" || mod == "ctrl" || mod == "control")
+                    modifiers |= ControlMask;
+                else if (mod == "Shift" || mod == "shift")
+                    modifiers |= ShiftMask;
+                else if (mod == "Alt" || mod == "alt")
+                    modifiers |= Mod1Mask;
+                else if (mod == "Super" || mod == "super" || mod == "Meta" || mod == "meta")
+                    modifiers |= Mod4Mask;
+                else {
+                    log("unknown shortcut modifier");
+                    return;
+                }
+            }
+            key = XKeysymToKeycode(display, XStringToKeysym(trigger.c_str()));
+            if (!key)
+                log("unknown shortcut key; use an X11 keysym such as Home or F6");
+        }
+        if (!display || !key)
+            return;
+        char keys[32];
+        XQueryKeymap(display, keys);
+        unsigned mask = 0;
+        Window root, child;
+        int rx, ry, wx, wy;
+        XQueryPointer(display, DefaultRootWindow(display), &root, &child, &rx, &ry, &wx, &wy,
+                      &mask);
+        bool pressed = (keys[key / 8] & (1 << (key % 8))) &&
+                       (mask & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask)) == modifiers;
+        if (pressed && !down)
+            counter(pidfile("toggle"), read_counter(pidfile("toggle")) + 1);
+        down = pressed;
+    }
+};
+Keyboard keyboard;
+struct Transfer {
+    Device &d;
+    bool *consumed = nullptr;
+    VkCommandPool pool{};
+    VkCommandBuffer cmd{};
+    VkFence fence{};
+    VkBuffer buffer{};
+    VkDeviceMemory memory{};
+    uint8_t *mapped = nullptr;
+    explicit Transfer(Device &device, bool *consumed_ = nullptr) : d(device), consumed(consumed_) {}
+    ~Transfer() {
+        if (mapped)
+            d.UnmapMemory(d.handle, memory);
+        if (buffer)
+            d.DestroyBuffer(d.handle, buffer, nullptr);
+        if (memory)
+            d.FreeMemory(d.handle, memory, nullptr);
+        if (fence)
+            d.DestroyFence(d.handle, fence, nullptr);
+        if (pool)
+            d.DestroyCommandPool(d.handle, pool, nullptr);
+    }
+    void check(VkResult r) {
+        if (r != VK_SUCCESS)
+            throw VulkanError(r);
+    }
+    void init(uint32_t family, size_t bytes) {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = family;
+        check(d.CreateCommandPool(d.handle, &pi, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        check(d.AllocateCommandBuffers(d.handle, &ai, &cmd));
+        if (d.loader_data)
+            check(d.loader_data(d.handle, cmd));
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(d.CreateFence(d.handle, &fi, nullptr, &fence));
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        check(d.CreateBuffer(d.handle, &bi, nullptr, &buffer));
+        VkMemoryRequirements req;
+        d.GetBufferMemoryRequirements(d.handle, buffer, &req);
+        uint32_t type = UINT32_MAX;
+        for (uint32_t i = 0; i < d.memory.memoryTypeCount; ++i)
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (d.memory.memoryTypes[i].propertyFlags &
+                 (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                type = i;
+                break;
+            }
+        if (type == UINT32_MAX)
+            throw std::runtime_error("no coherent host memory");
+        VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mi.allocationSize = req.size;
+        mi.memoryTypeIndex = type;
+        check(d.AllocateMemory(d.handle, &mi, nullptr, &memory));
+        check(d.BindBufferMemory(d.handle, buffer, memory, 0));
+        void *ptr = nullptr;
+        check(d.MapMemory(d.handle, memory, 0, VK_WHOLE_SIZE, 0, &ptr));
+        mapped = static_cast<uint8_t *>(ptr);
+    }
+    void begin() {
+        check(d.ResetCommandPool(d.handle, pool, 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(d.BeginCommandBuffer(cmd, &bi));
+    }
+    void barrier(VkImage image, VkImageLayout old, VkImageLayout next) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = old;
+        b.newLayout = next;
+        b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    }
+    void submit(VkQueue queue, uint32_t count, const VkSemaphore *waits,
+                VkSemaphore signal = VK_NULL_HANDLE) {
+        check(d.EndCommandBuffer(cmd));
+        check(d.ResetFences(d.handle, 1, &fence));
+        std::vector<VkPipelineStageFlags> stages(count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = count;
+        si.pWaitSemaphores = waits;
+        si.pWaitDstStageMask = stages.data();
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        if (signal) {
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &signal;
+        }
+        check(d.QueueSubmit(queue, 1, &si, fence));
+        if (consumed)
+            *consumed = true;
+        // Finite host resource lifetime; no OCR, network, or file waits on the render queue.
+        check(d.WaitForFences(d.handle, 1, &fence, VK_TRUE, UINT64_MAX));
+    }
+};
+// Compose on a storage buffer so swapchains need only transfer usage, not
+// storage-image support or extra game features. No host readback while visible.
+void gpu_composite(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_t wait_count,
+                   const VkSemaphore *waits, VkSemaphore signal, const Hud &hud, float white,
+                   VkImageLayout layout, bool *consumed) {
+    auto &d = *q.device;
+    d.create_compositor();
+    size_t count = size_t(hud.w) * hud.h, game_bytes = count * pixel_size(s.format);
+    Transfer t(d, consumed);
+    t.init(q.family, game_bytes + count * 4);
+    std::memcpy(t.mapped + game_bytes, hud.pixels.data(), count * 4);
+    VkDescriptorPool pool{};
+    struct Cleanup {
+        Device &d;
+        VkDescriptorPool &pool;
+        ~Cleanup() {
+            if (pool)
+                d.DestroyDescriptorPool(d.handle, pool, nullptr);
+        }
+    } cleanup{d, pool};
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 1;
+    pi.poolSizeCount = 1;
+    pi.pPoolSizes = &size;
+    t.check(d.CreateDescriptorPool(d.handle, &pi, nullptr, &pool));
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &d.descriptor_layout;
+    VkDescriptorSet set{};
+    t.check(d.AllocateDescriptorSets(d.handle, &ai, &set));
+    VkDescriptorBufferInfo buffer{t.buffer, 0, game_bytes + count * 4};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &buffer;
+    d.UpdateDescriptorSets(d.handle, 1, &write, 0, nullptr);
+    t.begin();
+    t.barrier(image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {int32_t(hud.x), int32_t(hud.y), 0};
+    region.imageExtent = {hud.w, hud.h, 1};
+    d.CmdCopyImageToBuffer(t.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.buffer, 1,
+                           &region);
+    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = t.buffer;
+    barrier.size = VK_WHOLE_SIZE;
+    d.CmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &barrier, 0,
+                         nullptr);
+    uint32_t format =
+        s.format == VK_FORMAT_R16G16B16A16_SFLOAT                                       ? 4
+        : s.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32                                ? 2
+        : s.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32                                ? 3
+        : (s.format == VK_FORMAT_B8G8R8A8_UNORM || s.format == VK_FORMAT_B8G8R8A8_SRGB) ? 1
+                                                                                        : 0;
+    uint32_t space = s.space == VK_COLOR_SPACE_HDR10_ST2084_EXT           ? 1
+                     : s.space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 2
+                                                                          : 0;
+    struct Params {
+        uint32_t format, space, count, hud_offset;
+        float white;
+    } params{format, space, uint32_t(count), uint32_t(game_bytes / 4), white};
+    d.CmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
+    d.CmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline_layout, 0, 1, &set, 0,
+                            nullptr);
+    d.CmdPushConstants(t.cmd, d.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params),
+                       &params);
+    d.CmdDispatch(t.cmd, 256, (count + 16383) / 16384, 1);
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    d.CmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    d.CmdCopyBufferToImage(t.cmd, t.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &region);
+    t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layout);
+    t.submit(queue, wait_count, waits, signal);
+}
+// Used by the swapchain hook and the windowless integration test. Capture always precedes HUD
+// composition.
+void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_t wait_count,
+             const VkSemaphore *waits, VkSemaphore signal, const Hud &hud, bool capture,
+             uint64_t request, VkImageLayout layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+             bool *consumed = nullptr) {
+    bool visible = !hud.pixels.empty();
+    float white = 203.f;
+    if (const char *e = getenv("WFFP_HDR_WHITE")) {
+        float f = std::strtof(e, nullptr);
+        if (std::isfinite(f) && f >= 80 && f <= 1000)
+            white = f;
+    }
+    bool compute = q.device->families[q.family].queueFlags & VK_QUEUE_COMPUTE_BIT;
+    if (visible && !capture && compute) {
+        gpu_composite(s, image, q, queue, wait_count, waits, signal, hud, white, layout, consumed);
+        return;
+    }
+    uint32_t x = capture ? 0 : hud.x, y = capture ? 0 : hud.y, w = capture ? s.extent.width : hud.w,
+             h = capture ? s.extent.height : hud.h;
+    unsigned stride = pixel_size(s.format);
+    Transfer t(*q.device, consumed);
+    t.init(q.family, size_t(w) * h * stride);
+    t.begin();
+    t.barrier(image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {int32_t(x), int32_t(y), 0};
+    region.imageExtent = {w, h, 1};
+    q.device->CmdCopyImageToBuffer(t.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.buffer, 1,
+                                   &region);
+    t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
+    t.submit(queue, wait_count, waits, visible ? VK_NULL_HANDLE : signal);
+    if (capture)
+        write_frame(s, t.mapped, request, white);
+    if (visible && compute) {
+        gpu_composite(s, image, q, queue, 0, nullptr, signal, hud, white, layout, consumed);
+        return;
+    }
+    if (visible) {
+        // Copy only the HUD rectangle back. Pixels outside it are never round-tripped.
+        for (uint32_t row = 0; row < hud.h; ++row) {
+            auto *dst = t.mapped + (size_t(hud.y - y + row) * w + hud.x - x) * stride;
+            blend(dst, hud.pixels.data() + size_t(row) * hud.w * 4, hud.w, s.format, s.space,
+                  white);
+        }
+        t.begin();
+        t.barrier(image, layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        region.bufferOffset = (size_t(hud.y - y) * w + hud.x - x) * stride;
+        region.bufferRowLength = w;
+        region.imageOffset = {int32_t(hud.x), int32_t(hud.y), 0};
+        region.imageExtent = {hud.w, hud.h, 1};
+        q.device->CmdCopyBufferToImage(t.cmd, t.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &region);
+        t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layout);
+        t.submit(queue, 0, nullptr, signal);
+    }
+}
+} // namespace wffp
+
+extern "C" {
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wffpGetInstanceProcAddr(VkInstance, const char *);
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wffpGetDeviceProcAddr(VkDevice, const char *);
+VKAPI_ATTR VkResult VKAPI_CALL wffpCreateInstance(const VkInstanceCreateInfo *ci,
+                                                  const VkAllocationCallbacks *a, VkInstance *out) {
+    auto *link = reinterpret_cast<VkLayerInstanceCreateInfo *>(const_cast<void *>(ci->pNext));
+    while (link && !(link->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO &&
+                     link->function == VK_LAYER_LINK_INFO))
+        link = reinterpret_cast<VkLayerInstanceCreateInfo *>(const_cast<void *>(link->pNext));
+    if (!link)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
+    link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+    auto result = create(ci, a, out);
+    if (result != VK_SUCCESS)
+        return result;
+    auto i = std::make_shared<wffp::Instance>();
+    i->handle = *out;
+    i->gipa = gipa;
+    i->memory = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        gipa(*out, "vkGetPhysicalDeviceMemoryProperties"));
+    i->queues = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        gipa(*out, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    i->caps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+        gipa(*out, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    std::lock_guard guard(wffp::mutex);
+    wffp::instances[wffp::dispatch_key(*out)] = i;
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL wffpDestroyInstance(VkInstance instance,
+                                               const VkAllocationCallbacks *a) {
+    std::shared_ptr<wffp::Instance> i;
+    {
+        std::lock_guard guard(wffp::mutex);
+        auto it = wffp::instances.find(wffp::dispatch_key(instance));
+        if (it == wffp::instances.end())
+            return;
+        i = it->second;
+        wffp::instances.erase(it);
+    }
+    reinterpret_cast<PFN_vkDestroyInstance>(i->gipa(instance, "vkDestroyInstance"))(instance, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL wffpCreateDevice(VkPhysicalDevice physical,
+                                                const VkDeviceCreateInfo *ci,
+                                                const VkAllocationCallbacks *a, VkDevice *out) {
+    auto *link = reinterpret_cast<VkLayerDeviceCreateInfo *>(const_cast<void *>(ci->pNext));
+    PFN_vkSetDeviceLoaderData loader = nullptr;
+    for (auto *p = link; p;
+         p = reinterpret_cast<VkLayerDeviceCreateInfo *>(const_cast<void *>(p->pNext)))
+        if (p->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO &&
+            p->function == VK_LOADER_DATA_CALLBACK)
+            loader = p->u.pfnSetDeviceLoaderData;
+    while (link && !(link->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO &&
+                     link->function == VK_LAYER_LINK_INFO))
+        link = reinterpret_cast<VkLayerDeviceCreateInfo *>(const_cast<void *>(link->pNext));
+    if (!link)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    std::shared_ptr<wffp::Instance> i;
+    {
+        std::lock_guard guard(wffp::mutex);
+        i = wffp::instances.at(wffp::dispatch_key(physical));
+    }
+    auto create = reinterpret_cast<PFN_vkCreateDevice>(
+        link->u.pLayerInfo->pfnNextGetInstanceProcAddr(i->handle, "vkCreateDevice"));
+    auto gdpa = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+    auto result = create(physical, ci, a, out);
+    if (result != VK_SUCCESS)
+        return result;
+    auto d = std::make_shared<wffp::Device>();
+    d->handle = *out;
+    d->physical = physical;
+    d->instance = i;
+    d->gdpa = gdpa;
+    d->loader_data = loader;
+    d->load();
+    i->memory(physical, &d->memory);
+    uint32_t n = 0;
+    i->queues(physical, &n, nullptr);
+    d->families.resize(n);
+    i->queues(physical, &n, d->families.data());
+    std::lock_guard guard(wffp::mutex);
+    wffp::devices[*out] = d;
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL wffpDestroyDevice(VkDevice device, const VkAllocationCallbacks *a) {
+    std::shared_ptr<wffp::Device> d;
+    {
+        std::lock_guard guard(wffp::mutex);
+        d = wffp::devices.at(device);
+        wffp::devices.erase(device);
+        for (auto it = wffp::queues.begin(); it != wffp::queues.end();)
+            if (it->second.device == d)
+                it = wffp::queues.erase(it);
+            else
+                ++it;
+    }
+    d->destroy_compositor();
+    d->DestroyDevice(device, a);
+}
+VKAPI_ATTR void VKAPI_CALL wffpGetDeviceQueue(VkDevice device, uint32_t family, uint32_t index,
+                                              VkQueue *out) {
+    std::lock_guard guard(wffp::mutex);
+    auto d = wffp::devices.at(device);
+    d->GetDeviceQueue(device, family, index, out);
+    wffp::queues.insert_or_assign(*out, wffp::Queue{d, family});
+}
+VKAPI_ATTR void VKAPI_CALL wffpGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *info,
+                                               VkQueue *out) {
+    std::lock_guard guard(wffp::mutex);
+    auto d = wffp::devices.at(device);
+    d->GetDeviceQueue2(device, info, out);
+    if (*out)
+        wffp::queues.insert_or_assign(
+            *out, wffp::Queue{d, info->queueFamilyIndex,
+                              bool(info->flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT)});
+}
+VKAPI_ATTR VkResult VKAPI_CALL wffpCreateWaylandSurfaceKHR(VkInstance instance,
+                                                           const VkWaylandSurfaceCreateInfoKHR *ci,
+                                                           const VkAllocationCallbacks *a,
+                                                           VkSurfaceKHR *out) {
+    std::shared_ptr<wffp::Instance> i;
+    {
+        std::lock_guard guard(wffp::mutex);
+        i = wffp::instances.at(wffp::dispatch_key(instance));
+    }
+    auto create = reinterpret_cast<PFN_vkCreateWaylandSurfaceKHR>(
+        i->gipa(instance, "vkCreateWaylandSurfaceKHR"));
+    if (!create)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    auto result = create(instance, ci, a, out);
+    if (result == VK_SUCCESS) {
+        std::lock_guard guard(wffp::mutex);
+        wffp::wayland_surfaces[*out] = true;
+    }
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL wffpDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
+                                                 const VkAllocationCallbacks *a) {
+    std::shared_ptr<wffp::Instance> i;
+    {
+        std::lock_guard guard(wffp::mutex);
+        i = wffp::instances.at(wffp::dispatch_key(instance));
+        wffp::wayland_surfaces.erase(surface);
+    }
+    reinterpret_cast<PFN_vkDestroySurfaceKHR>(i->gipa(instance, "vkDestroySurfaceKHR"))(instance,
+                                                                                        surface, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL wffpCreateSwapchainKHR(VkDevice device,
+                                                      const VkSwapchainCreateInfoKHR *info,
+                                                      const VkAllocationCallbacks *a,
+                                                      VkSwapchainKHR *out) {
+    std::shared_ptr<wffp::Device> d;
+    {
+        std::lock_guard guard(wffp::mutex);
+        d = wffp::devices.at(device);
+    }
+    auto ci = *info;
+    bool enabled = false;
+    if (!wffp::session().empty() && wffp::pixel_size(ci.imageFormat) &&
+        wffp::supported_space(ci.imageColorSpace) && ci.imageArrayLayers == 1 &&
+        uint64_t(ci.imageExtent.width) * ci.imageExtent.height <= 33177600 &&
+        !(ci.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) &&
+        ci.presentMode != VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR &&
+        ci.presentMode != VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR) {
+        VkSurfaceCapabilitiesKHR caps{};
+        VkImageUsageFlags flags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (d->instance->caps && d->instance->caps(d->physical, ci.surface, &caps) == VK_SUCCESS &&
+            (caps.supportedUsageFlags & flags) == flags) {
+            ci.imageUsage |= flags;
+            enabled = true;
+        }
+    }
+    auto result = d->CreateSwapchainKHR(device, &ci, a, out);
+    if (result != VK_SUCCESS)
+        return result;
+    auto s = std::make_shared<wffp::Swapchain>();
+    s->device = d;
+    s->handle = *out;
+    s->extent = ci.imageExtent;
+    s->format = ci.imageFormat;
+    s->space = ci.imageColorSpace;
+    s->enabled = enabled;
+    {
+        std::lock_guard guard(wffp::mutex);
+        s->wayland = wffp::wayland_surfaces.count(ci.surface) > 0;
+    }
+    if (s->wayland && enabled)
+        wffp::counter(wffp::pidfile("wayland"), 1);
+    if (enabled) {
+        uint32_t n = 0;
+        result = d->GetSwapchainImagesKHR(device, *out, &n, nullptr);
+        if (result == VK_SUCCESS) {
+            s->images.resize(n);
+            result = d->GetSwapchainImagesKHR(device, *out, &n, s->images.data());
+        }
+        s->enabled = result == VK_SUCCESS;
+        s->ready.resize(n);
+        VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (auto &v : s->ready)
+            if (d->CreateSemaphore(device, &sem, nullptr, &v) != VK_SUCCESS)
+                s->enabled = false;
+        wffp::counter(wffp::pidfile("layer"), uint64_t(s->extent.width) * s->extent.height);
+        wffp::log("Vulkan swapchain attached");
+    } else if (!wffp::session().empty())
+        wffp::log("unsupported swapchain format, color space, protection, or transfer usage; "
+                  "overlay disabled");
+    {
+        std::lock_guard guard(wffp::mutex);
+        wffp::swaps[*out] = s;
+    }
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL wffpDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swap,
+                                                   const VkAllocationCallbacks *a) {
+    std::lock_guard guard(wffp::mutex);
+    auto d = wffp::devices.at(device);
+    auto it = wffp::swaps.find(swap);
+    if (it != wffp::swaps.end()) {
+        for (auto sem : it->second->ready)
+            if (sem)
+                d->DestroySemaphore(device, sem, nullptr);
+        wffp::swaps.erase(it);
+    }
+    d->DestroySwapchainKHR(device, swap, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
+    // Short, serialized hook; applications already externally synchronize their queue.
+    std::lock_guard guard(wffp::mutex);
+    auto qi = wffp::queues.find(queue);
+    if (qi == wffp::queues.end())
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto &q = qi->second;
+    auto copy = *info;
+    if (wffp::session().empty())
+        return q.device->QueuePresentKHR(queue, info);
+    std::vector<VkSemaphore> signals;
+    uint32_t wait_count = info->waitSemaphoreCount;
+    const VkSemaphore *waits = info->pWaitSemaphores;
+    uint64_t request = wffp::read_counter(wffp::file("capture"));
+    for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+        auto it = wffp::swaps.find(info->pSwapchains[i]);
+        if (it == wffp::swaps.end())
+            continue;
+        auto &s = *it->second;
+        if (!s.wayland)
+            wffp::keyboard.poll();
+        if (!s.enabled || q.protected_queue ||
+            !(q.device->families[q.family].queueFlags &
+              (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) ||
+            info->pImageIndices[i] >= s.images.size())
+            continue;
+        auto hud = wffp::read_hud(s.extent);
+        bool capture = request && request != s.last_capture;
+        if (hud.pixels.empty() && !capture)
+            continue;
+        // Once any submit consumes the game's waits, subsequent swapchains run on this same queue.
+        // Each image has its own present semaphore, reused only after the game reacquires that
+        // image.
+        auto signal = s.ready[info->pImageIndices[i]];
+        bool consumed = false;
+        try {
+            wffp::process(s, s.images[info->pImageIndices[i]], q, queue, wait_count, waits, signal,
+                          hud, capture, request, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, &consumed);
+            wait_count = 0;
+            waits = nullptr;
+            signals.push_back(signal);
+            s.last_capture = request;
+        } catch (const wffp::VulkanError &e) {
+            wffp::log(e.what());
+            if (e.result == VK_ERROR_DEVICE_LOST)
+                return e.result;
+            // A resource allocation failure must disable the HUD, not the game.
+            s.enabled = false;
+            if (consumed) {
+                wait_count = 0;
+                waits = nullptr;
+            }
+        } catch (const std::exception &e) {
+            wffp::log(e.what());
+            s.enabled = false;
+            if (consumed) {
+                wait_count = 0;
+                waits = nullptr;
+            }
+        }
+    }
+    if (!signals.empty()) {
+        copy.waitSemaphoreCount = signals.size();
+        copy.pWaitSemaphores = signals.data();
+    } else {
+        copy.waitSemaphoreCount = wait_count;
+        copy.pWaitSemaphores = waits;
+    }
+    return q.device->QueuePresentKHR(queue, &copy);
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wffpGetDeviceProcAddr(VkDevice device, const char *name) {
+#define HOOK(n)                                                                                    \
+    if (!std::strcmp(name, "vk" #n))                                                               \
+        return reinterpret_cast<PFN_vkVoidFunction>(wffp##n);
+    HOOK(GetDeviceProcAddr)
+    HOOK(DestroyDevice) HOOK(GetDeviceQueue) HOOK(GetDeviceQueue2) HOOK(CreateSwapchainKHR)
+        HOOK(DestroySwapchainKHR) HOOK(QueuePresentKHR)
+#undef HOOK
+            std::shared_ptr<wffp::Device>
+                d;
+    {
+        std::lock_guard guard(wffp::mutex);
+        auto it = wffp::devices.find(device);
+        if (it == wffp::devices.end())
+            return nullptr;
+        d = it->second;
+    }
+    return d->gdpa(device, name);
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wffpGetInstanceProcAddr(VkInstance instance,
+                                                                 const char *name) {
+#define HOOK(n)                                                                                    \
+    if (!std::strcmp(name, "vk" #n))                                                               \
+        return reinterpret_cast<PFN_vkVoidFunction>(wffp##n);
+    HOOK(CreateWaylandSurfaceKHR)
+    HOOK(DestroySurfaceKHR) HOOK(GetInstanceProcAddr) HOOK(GetDeviceProcAddr) HOOK(CreateInstance)
+        HOOK(DestroyInstance) HOOK(CreateDevice) HOOK(DestroyDevice) HOOK(GetDeviceQueue)
+            HOOK(GetDeviceQueue2) HOOK(CreateSwapchainKHR) HOOK(DestroySwapchainKHR)
+                HOOK(QueuePresentKHR)
+#undef HOOK
+                    if (!instance) return nullptr;
+    std::shared_ptr<wffp::Instance> i;
+    {
+        std::lock_guard guard(wffp::mutex);
+        auto it = wffp::instances.find(wffp::dispatch_key(instance));
+        if (it == wffp::instances.end())
+            return nullptr;
+        i = it->second;
+    }
+    return i->gipa(instance, name);
+}
+VKAPI_ATTR VkResult VKAPI_CALL
+vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *info) {
+    if (!info || info->loaderLayerInterfaceVersion < 2)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    info->loaderLayerInterfaceVersion = 2;
+    info->pfnGetInstanceProcAddr = wffpGetInstanceProcAddr;
+    info->pfnGetDeviceProcAddr = wffpGetDeviceProcAddr;
+    info->pfnGetPhysicalDeviceProcAddr = nullptr;
+    return VK_SUCCESS;
+}
+}

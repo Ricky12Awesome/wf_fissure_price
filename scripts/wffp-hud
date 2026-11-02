@@ -1,0 +1,27 @@
+#!/bin/sh
+
+if [ "$#" -eq 0 ]; then
+	printf '%s\n' 'usage: wffp-hud COMMAND [ARG ...]' >&2
+	exit 2
+fi
+
+if [ -n "${WFFP_CLI:-}" ]; then
+	cli=$WFFP_CLI
+else
+	case $0 in
+		*/*) launcher_path=$0 ;;
+		*) launcher_path=./$0 ;;
+	esac
+	launcher_dir=${launcher_path%/*}
+	launcher_dir=$(CDPATH= cd -- "$launcher_dir" && pwd) || exit 1
+	if [ -x "$launcher_dir/wffp-cli" ]; then
+		cli=$launcher_dir/wffp-cli
+	else
+		cli=$(command -v wffp-cli) || {
+			printf '%s\n' 'wffp-hud: wffp-cli not found' >&2
+			exit 127
+		}
+	fi
+fi
+
+exec "$cli" --overlay-method game -- "$@"

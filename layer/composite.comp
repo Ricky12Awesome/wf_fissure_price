@@ -1,0 +1,42 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) buffer Pixels { uint data[]; };
+layout(push_constant) uniform Params { uint format; uint space; uint count; uint hud_offset; float white; } p;
+vec3 linear_srgb(vec3 x) { return mix(pow((x+.055)/1.055,vec3(2.4)),x/12.92,lessThanEqual(x,vec3(.04045))); }
+vec3 encode_srgb(vec3 x) { x=max(x,vec3(0)); return mix(1.055*pow(x,vec3(1./2.4))-.055,12.92*x,lessThanEqual(x,vec3(.0031308))); }
+vec3 pq_decode(vec3 x) { vec3 v=pow(max(x,vec3(0)),vec3(1./78.84375)); return 10000*pow(max(v-.8359375,vec3(0))/max(18.8515625-18.6875*v,vec3(1e-6)),vec3(1./.1593017578125)); }
+vec3 pq_encode(vec3 x) { vec3 v=pow(max(x,vec3(0))/10000,vec3(.1593017578125)); return pow((.8359375+18.8515625*v)/(1+18.6875*v),vec3(78.84375)); }
+vec3 to709(vec3 x) { return vec3(dot(x,vec3(1.660491,-.587641,-.072850)),dot(x,vec3(-.124550,1.132900,-.008349)),dot(x,vec3(-.018151,-.100579,1.118730))); }
+vec3 to2020(vec3 x) { return vec3(dot(x,vec3(.627404,.329283,.043313)),dot(x,vec3(.069097,.919540,.011362)),dot(x,vec3(.016391,.088013,.895595))); }
+void main() {
+    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64;
+    if(i>=p.count) return;
+    vec4 hud=unpackUnorm4x8(data[p.hud_offset+i]);
+    if(hud.a==0) return;
+    uint stride=p.format==4?2:1;
+    uint raw=data[i*stride];
+    vec3 color;
+    if(p.format==4) color=vec3(unpackHalf2x16(raw),unpackHalf2x16(data[i*2+1]).x);
+    else if(p.format>=2) {
+        color=vec3(raw&1023,(raw>>10)&1023,(raw>>20)&1023)/1023.;
+        if(p.format==3) color=color.bgr;
+    } else { color=unpackUnorm4x8(raw).rgb; if(p.format==1) color=color.bgr; }
+    if(p.space==1) color=to709(pq_decode(color));
+    else if(p.space==2) color*=80;
+    else color=linear_srgb(color)*203;
+    color=mix(color,linear_srgb(hud.rgb)*p.white,hud.a);
+    if(p.space==1) color=pq_encode(to2020(color));
+    else if(p.space==2) color/=80;
+    else color=encode_srgb(color/203);
+    if(p.format==4) {
+        data[i*2]=packHalf2x16(color.rg);
+        data[i*2+1]=(data[i*2+1]&0xffff0000)|(packHalf2x16(vec2(color.b,0))&0xffff);
+    } else if(p.format>=2) {
+        if(p.format==3) color=color.bgr;
+        uvec3 v=uvec3(round(clamp(color,0,1)*1023));
+        data[i]=(raw&0xc0000000)|v.r|(v.g<<10)|(v.b<<20);
+    } else {
+        if(p.format==1) color=color.bgr;
+        data[i]=(raw&0xff000000)|(packUnorm4x8(vec4(color,0))&0x00ffffff);
+    }
+}

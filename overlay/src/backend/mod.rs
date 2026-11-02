@@ -1,5 +1,5 @@
-use femtovg::renderer::OpenGl;
 use femtovg::Renderer;
+use femtovg::renderer::OpenGl;
 
 use crate::{Error, OverlayConf, OverlayRenderer};
 
@@ -21,6 +21,7 @@ pub trait OverlayBackend {
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub enum OverlayMethod {
+    Game,
     Wayland,
     Image,
     X11,
@@ -52,6 +53,7 @@ impl OverlayBackend for OverlayBackendImpl {
 
 pub fn get_backend(method: OverlayMethod) -> Option<OverlayBackendImpl> {
     match method {
+        OverlayMethod::Game => None,
         #[cfg(feature = "wayland")]
         OverlayMethod::Wayland => Some(OverlayBackendImpl::Wayland(wayland::WaylandOverlayBackend)),
         #[cfg(not(feature = "wayland"))]

@@ -1,3 +1,4 @@
+mod game;
 mod portal;
 
 use std::ops::Deref;
@@ -65,6 +66,13 @@ async fn activate(
 }
 
 async fn run_program(args: Args) -> anyhow::Result<()> {
+    if matches!(args.overlay.method, bin::args::ArgOverlayMethod::Game) {
+        return game::run(args).await;
+    }
+    anyhow::ensure!(
+        args.command.is_empty(),
+        "game commands require --overlay-method game"
+    );
     // Register on the main runtime before either the shortcut or screenshot
     // threads can make the first request on ashpd's shared D-Bus connection.
     if !args.now && matches!(args.shortcut.method, ArgShortcutMethod::Portal) {

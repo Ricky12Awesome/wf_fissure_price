@@ -48,9 +48,7 @@ pub fn filter_and_separate_parts_from_part_box(
     let (filtered, (total_even, total_odd)) = theme.filter(image);
 
     #[cfg(debug_assertions)]
-    if let Err(error) = filtered.save("filtered.png") {
-        log::warn!("Failed to write filtered debug image: {error}");
-    }
+    save_debug_image("filtered.png", &filtered);
 
     if total_even == 0.0 && total_odd == 0.0 {
         return vec![];
@@ -111,14 +109,25 @@ pub fn filter_and_separate_parts_from_part_box(
         }
 
         #[cfg(debug_assertions)]
-        if let Err(error) = cropped.save(format!("part-{i}.png")) {
-            log::warn!("Failed to write part {i} debug image: {error}");
-        }
+        save_debug_image(&format!("part-{i}.png"), &cropped);
 
         images.push(cropped.into());
     }
 
     images
+}
+
+// A game backend must not leave debug images in the game's working directory.
+#[cfg(debug_assertions)]
+fn save_debug_image(name: &str, image: &RgbImage) {
+    if let Some(dir) = std::env::var_os("WFFP_OCR_DEBUG_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        if let Err(error) = std::fs::create_dir_all(&dir)
+            .and_then(|_| image.save(dir.join(name)).map_err(std::io::Error::other))
+        {
+            log::warn!("Failed to write OCR debug image: {error}");
+        }
+    }
 }
 
 #[allow(unused)]
@@ -157,8 +166,18 @@ pub fn reward_image_to_reward_names<'a>(
     themes: Option<&'a Themes>,
     theme: Option<&'a Theme>,
 ) -> crate::Result<(Vec<String>, &'a Theme)> {
-    let themes = themes.unwrap_or(&DEFAULT_THEMES);
     let scale = get_scale(&image)?;
+    reward_image_to_reward_names_scaled(image, themes, theme, scale)
+}
+
+/// Extract using the physical game UI scale, independent of compositor scaling.
+pub fn reward_image_to_reward_names_scaled<'a>(
+    image: DynamicImage,
+    themes: Option<&'a Themes>,
+    theme: Option<&'a Theme>,
+    scale: f32,
+) -> crate::Result<(Vec<String>, &'a Theme)> {
+    let themes = themes.unwrap_or(&DEFAULT_THEMES);
 
     let theme = theme
         .or_else(|| themes.detect_theme(&image, scale))
@@ -192,7 +211,17 @@ pub fn reward_image_to_items<'a>(
     image: DynamicImage,
     theme: Option<&'a Theme>,
 ) -> crate::Result<(Vec<Item>, &'a Theme)> {
-    let (text, theme) = reward_image_to_reward_names(image, None, theme)?;
+    let scale = get_scale(&image)?;
+    reward_image_to_items_scaled(items, image, theme, scale)
+}
+
+pub fn reward_image_to_items_scaled<'a>(
+    items: &Items,
+    image: DynamicImage,
+    theme: Option<&'a Theme>,
+    scale: f32,
+) -> crate::Result<(Vec<Item>, &'a Theme)> {
+    let (text, theme) = reward_image_to_reward_names_scaled(image, None, theme, scale)?;
 
     let mut result = vec![];
     for item_og in text {

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Build and install without launching the CLI or any graphical process.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+prefix=${WFFP_PREFIX:-"$HOME/.local"}
+with_32=false
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --prefix) prefix=$2; shift 2 ;;
+        --with-32) with_32=true; shift ;;
+        *) printf '%s\n' 'usage: scripts/install-hud [--prefix DIR] [--with-32]' >&2; exit 2 ;;
+    esac
+done
+cd "$repo"
+cargo build --release --package cli --bin wffp-cli
+cmake -S layer -B target/layer-install -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build target/layer-install
+cmake --install target/layer-install
+if [ "$with_32" = true ]; then
+    # Requires the distribution's multilib C++ toolchain and 32-bit libX11.
+    cmake -S layer -B target/layer-install32 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_SHARED_LINKER_FLAGS=-m32
+    cmake --build target/layer-install32
+    cmake --install target/layer-install32
+fi
+install -d "$prefix/bin"
+install -m 755 target/release/wffp-cli scripts/wffp-hud "$prefix/bin/"
+printf 'Installed. Add %s/bin to PATH, then use: wffp-hud COMMAND [ARGS...]\n' "$prefix"

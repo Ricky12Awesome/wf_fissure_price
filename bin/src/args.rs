@@ -18,6 +18,8 @@ pub enum ArgShortcutMethod {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum ArgOverlayMethod {
+    /// In-process Vulkan overlay, launched with wffp-hud COMMAND
+    Game,
     Wayland,
     X11,
     #[default]
@@ -76,6 +78,7 @@ impl clap::ValueEnum for ArgDetectionMethod {
 impl From<ArgOverlayMethod> for OverlayMethod {
     fn from(value: ArgOverlayMethod) -> Self {
         match value {
+            ArgOverlayMethod::Game => OverlayMethod::Game,
             ArgOverlayMethod::Wayland => OverlayMethod::Wayland,
             ArgOverlayMethod::X11 => OverlayMethod::X11,
             ArgOverlayMethod::Auto => OverlayMethod::Auto,
@@ -184,7 +187,7 @@ pub struct ArgOverlay {
     // #[serde(skip)]
     /// Overlay method to use, auto depends on XDG_SESSION_TYPE
     ///
-    /// only wayland is implemented
+    /// game hooks Vulkan (including DXVK/VKD3D); wayland uses a separate surface
     pub method: ArgOverlayMethod,
 
     // #[cfg_attr(feature = "clap", clap(skip))]
@@ -350,7 +353,31 @@ pub struct ArgMisc {
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
 #[cfg_attr(feature = "clap", clap(author, version, about, long_about = None))]
 #[cfg_attr(feature = "clap", command(styles = STYLE))]
+#[cfg_attr(feature = "clap", command(group(clap::ArgGroup::new("overlay_group").multiple(true))))]
+#[cfg_attr(feature = "clap", command(group(clap::ArgGroup::new("shortcut_group").multiple(true))))]
+#[cfg_attr(feature = "clap", command(group(clap::ArgGroup::new("geometry_group").multiple(true))))]
 pub struct Args {
+    #[cfg_attr(feature = "clap", clap(long, default_value = "1", value_parser = parse_ui_scale))]
+    /// Warframe UI scale multiplier, independent of render resolution and desktop scaling
+    pub game_ui_scale: f32,
+
+    #[cfg_attr(feature = "clap", clap(long, default_value = "auto", value_parser = ["auto", "x11", "portal", "none"]))]
+    /// In-game shortcut source: X11/Xwayland key polling or native Wayland portal
+    pub game_shortcut: String,
+
+    #[cfg_attr(feature = "clap", clap(long))]
+    /// Directory containing VkLayer_wffp.json (otherwise locate the installed layer)
+    pub game_layer_dir: Option<PathBuf>,
+
+    #[cfg_attr(feature = "clap", clap(long))]
+    /// TrueType/OpenType font for the in-game HUD
+    pub game_font: Option<PathBuf>,
+
+    #[cfg_attr(feature = "clap", clap(last = true, allow_hyphen_values = true))]
+    #[serde(skip)]
+    /// Game command after --, required by --overlay-method game
+    pub command: Vec<std::ffi::OsString>,
+
     #[cfg_attr(feature = "clap", command(flatten))]
     pub shortcut: ArgShortcut,
 
@@ -434,10 +461,10 @@ impl Args {
 impl Args {
     fn get_overlay_margin(&self) -> OverlayMargin {
         OverlayMargin {
-            top: self.overlay.margin_arg[0],
-            right: self.overlay.margin_arg[1],
-            bottom: self.overlay.margin_arg[2],
-            left: self.overlay.margin_arg[3],
+            top: self.overlay.margin_arg.first().copied().unwrap_or_default(),
+            right: self.overlay.margin_arg.get(1).copied().unwrap_or_default(),
+            bottom: self.overlay.margin_arg.get(2).copied().unwrap_or_default(),
+            left: self.overlay.margin_arg.get(3).copied().unwrap_or_default(),
         }
     }
 
@@ -452,5 +479,15 @@ impl Args {
             (_, Some(geometry_command)) => GeometryMethod::Command(geometry_command.clone()),
             _ => self.geometry.method.clone(),
         }
+    }
+}
+
+#[cfg(feature = "clap")]
+fn parse_ui_scale(value: &str) -> Result<f32, String> {
+    let scale: f32 = value.parse().map_err(|_| "expected a scale number")?;
+    if scale.is_finite() && (0.5..=3.0).contains(&scale) {
+        Ok(scale)
+    } else {
+        Err("UI scale must be between 0.5 and 3.0".into())
     }
 }
