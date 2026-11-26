@@ -37,6 +37,30 @@ enum CaptureKind {
     ThemeTest,
 }
 
+#[derive(Default)]
+struct AutomaticCapture {
+    pending: Option<(Instant, u64)>,
+}
+
+impl AutomaticCapture {
+    fn schedule(&mut self, sequence: u64, now: Instant) {
+        self.pending = Some((now + bin::watcher::AUTO_CAPTURE_DELAY, sequence));
+    }
+
+    fn deadline(&self) -> Instant {
+        self.pending
+            .map_or_else(|| Instant::now() + Duration::from_secs(3600), |(at, _)| at)
+    }
+
+    fn take_due(&mut self, sequence: u64, now: Instant) -> bool {
+        if self.pending.is_some_and(|(at, _)| now >= at) {
+            let (_, scheduled_sequence) = self.pending.take().unwrap();
+            return scheduled_sequence == sequence;
+        }
+        false
+    }
+}
+
 fn capture_kind(dir: &Path, request: u64) -> CaptureKind {
     if fs::read_to_string(dir.join("test-capture"))
         .ok()
@@ -463,10 +487,17 @@ fn render_test_hud(frame: &Frame, args: &Args, font: &FontArc) -> anyhow::Result
     );
     let lines = match lib::ocr::detect_header_theme(&frame.image, ui_scale) {
         Ok(report) => {
-            let name = report.theme.as_deref().unwrap_or("Unknown");
+            let name = report
+                .theme
+                .as_deref()
+                .unwrap_or(if report.candidates.is_empty() {
+                    "Unknown"
+                } else {
+                    "Ambiguous"
+                });
             info!(
-                "Theme test: detected={name}, OCR={:?}, distance={}",
-                report.text, report.distance
+                "Theme test: detected={name}, OCR={:?}, distance={}, candidates={:?}",
+                report.text, report.distance, report.candidates
             );
             vec![
                 "Theme / OCR test".to_string(),
@@ -479,7 +510,9 @@ fn render_test_hud(frame: &Frame, args: &Args, font: &FontArc) -> anyhow::Result
                         &report.text
                     }
                 ),
-                if report.theme.is_some() {
+                if report.candidates.len() > 1 {
+                    format!("Similar colors: {}", report.candidates.join(" / "))
+                } else if report.theme.is_some() {
                     format!("Menu header recognized (distance {})", report.distance)
                 } else {
                     "Open Customize UI Theme / Theme to test detection".to_string()
@@ -609,33 +642,24 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         start_portal(&session, &sequence, &args).await?;
         portal_started = true;
     }
-    // The launcher may remove/recreate EE.log while starting the game. Watch its
-    // directory even when the log itself is temporarily absent.
+    // Deliver log transitions promptly; the main loop owns the delayed capture,
+    // so closes and manual shortcuts can cancel it while the delay is running.
+    let (auto_tx, mut auto_rx) = tokio::sync::mpsc::unbounded_channel();
     let log = bin::watcher::get_default_ee_log_path();
-    if log.parent().is_some_and(Path::is_dir) {
-        let (session, sequence) = (session.clone(), sequence.clone());
-        std::thread::spawn(move || {
-            let capture_dir = session.clone();
-            let close_dir = session.clone();
-            let close_sequence = sequence.clone();
-            if let Err(e) = bin::watcher::log_watcher(
-                log,
-                move || {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    if let Err(e) = request_capture(&capture_dir, &sequence) {
-                        warn!("{e:#}");
-                    }
-                },
-                move || {
-                    close_sequence.fetch_add(1, Ordering::SeqCst);
-                    clear_huds(&close_dir);
-                    let _ = atomic_write(&close_dir.join("capture"), b"0");
-                },
-            ) {
-                warn!("EE.log watcher: {e:#}");
-            }
-        });
-    }
+    std::thread::spawn(move || {
+        let ready_tx = auto_tx.clone();
+        if let Err(e) = bin::watcher::log_watcher(
+            log,
+            move || {
+                let _ = ready_tx.send(bin::watcher::RewardEvent::Ready);
+            },
+            move || {
+                let _ = auto_tx.send(bin::watcher::RewardEvent::Closed);
+            },
+        ) {
+            warn!("EE.log watcher: {e:#}");
+        }
+    });
     let existing = std::env::var("VK_INSTANCE_LAYERS").unwrap_or_default();
     let layers = if existing.split(':').any(|s| s == "VK_LAYER_WFFP_hud") {
         existing
@@ -678,16 +702,47 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let start = Instant::now();
     let mut attached = false;
     let mut warned = false;
+    let mut automatic = AutomaticCapture::default();
     if args.now {
         request_capture(&session, &sequence)?;
     }
     let status = loop {
         tokio::select! {
+            biased;
             status = child.wait() => break status?,
             signal = tokio::signal::ctrl_c() => {
                 signal?;
                 let _ = child.start_kill();
                 break child.wait().await?;
+            }
+            Some(event) = auto_rx.recv() => {
+                match event {
+                    bin::watcher::RewardEvent::Ready => {
+                        let pending = fs::read_to_string(session.join("capture"))
+                            .ok().and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n != 0);
+                        if !pending {
+                            automatic.schedule(sequence.load(Ordering::SeqCst), Instant::now());
+                            debug!("Automatic reward capture scheduled after 1500 ms");
+                        } else {
+                            debug!("Automatic reward capture skipped: capture/HUD already active");
+                        }
+                    }
+                    bin::watcher::RewardEvent::Closed => {
+                        automatic.pending = None;
+                        sequence.fetch_add(1, Ordering::SeqCst);
+                        clear_huds(&session);
+                        atomic_write(&session.join("capture"), b"0")?;
+                        debug!("Reward selection closed; cancelled automatic capture and HUD");
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(automatic.deadline().into()), if automatic.pending.is_some() => {
+                if automatic.take_due(sequence.load(Ordering::SeqCst), Instant::now()) {
+                    let request = request_capture(&session, &sequence)?;
+                    debug!("Automatic reward capture requested: request={request}");
+                } else {
+                    debug!("Automatic reward capture cancelled by manual action");
+                }
             }
             Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                 match result {
@@ -696,6 +751,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                             Ok(Some(bytes)) => atomic_write(&session.join(format!("hud-{pid}")),&bytes)?,
                             empty_or_error => {
                                 if let Err(e)=empty_or_error { warn!("Game OCR: {e:#}"); }
+                                debug!("No reward HUD produced for request={request}");
                                 atomic_write(&session.join("capture"),b"0")?;
                             }
                         }
@@ -768,17 +824,45 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn automatic_capture_keeps_delay_and_cancels_on_manual_actions_or_selection_close() {
+        let now = Instant::now();
+        let mut automatic = AutomaticCapture::default();
+        automatic.schedule(10, now);
+        assert!(!automatic.take_due(10, now + Duration::from_millis(1499)));
+        assert!(automatic.take_due(10, now + Duration::from_millis(1500)));
+        assert!(
+            !automatic.take_due(10, now + Duration::from_secs(2)),
+            "must fire once"
+        );
+        automatic.schedule(10, now);
+        assert!(
+            !automatic.take_due(11, now + Duration::from_secs(2)),
+            "manual capture supersedes automatic"
+        );
+        automatic.schedule(11, now);
+        automatic.pending = None;
+        assert!(
+            !automatic.take_due(12, now + Duration::from_secs(2)),
+            "selection close cancels delay"
+        );
+        automatic.schedule(12, now + Duration::from_secs(3));
+        assert!(!automatic.take_due(12, now + Duration::from_millis(4499)));
+        assert!(
+            automatic.take_due(12, now + Duration::from_millis(4500)),
+            "next cycle still activates"
+        );
+    }
+
     fn region_message(image: &DynamicImage, request: u64, rewards: bool, scale: f32) -> Vec<u8> {
-        let mut regions = vec![
-            ((105.0 * scale) as u32 - 1, (85.0 * scale) as u32, 3, 3),
-            (
-                (187.5 * scale) as u32,
-                (45.0 * scale) as u32,
-                (675.0 * scale) as u32,
-                (45.0 * scale) as u32,
-            ),
-        ];
+        let mut regions = vec![(
+            (187.5 * scale) as u32,
+            (45.0 * scale) as u32,
+            (675.0 * scale) as u32,
+            (45.0 * scale) as u32,
+        )];
         if rewards {
+            regions.insert(0, ((105.0 * scale) as u32 - 1, (85.0 * scale) as u32, 3, 3));
             regions.push((
                 (image.width() as f32 / 2.0 - 960.0 * scale / 2.0) as u32,
                 (220.0 * scale + 240.0 * scale - 48.0 * scale) as u32,
@@ -886,6 +970,28 @@ mod tests {
         let text = lib::ocr::image_to_string(&panel).unwrap();
         assert!(text.contains("Detected theme: Equinox"), "{text}");
         assert!(text.contains("F8"), "{text}");
+    }
+
+    #[test]
+    fn theme_test_overlay_explains_ambiguous_header_colors() {
+        let image = image::load_from_memory(include_bytes!(
+            "../../lib/tests/fixtures/deadlock-a-header.png"
+        ))
+        .unwrap();
+        let args = <Args as clap::Parser>::parse_from(["wffp-cli", "--overlay-method", "game"]);
+        let font = load_font(&args).unwrap();
+        let scale = lib::util::get_scale(&image).unwrap();
+        let frame = decode_frame(&region_message(&image, 1, false, scale)).unwrap();
+        let hud = render_test_hud(&frame, &args, &font).unwrap().unwrap();
+        let (width, height) = (u32_at(&hud, 12), u32_at(&hud, 16));
+        let mut panel: DynamicImage = RgbaImage::from_raw(width, height, hud[28..].to_vec())
+            .unwrap()
+            .into();
+        panel.invert();
+        let text = lib::ocr::image_to_string(&panel).unwrap();
+        assert!(text.contains("Detected theme: Ambiguous"), "{text}");
+        assert!(text.contains("Similar colors:"), "{text}");
+        assert!(!text.contains("Open Customize"), "{text}");
     }
 
     #[test]

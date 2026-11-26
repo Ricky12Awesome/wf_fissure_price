@@ -3,9 +3,9 @@ use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use log::debug;
+use log::{debug, warn};
 use notify::{Config, EventKind, RecursiveMode, Watcher};
 
 pub fn get_default_ee_log_path() -> PathBuf {
@@ -16,64 +16,112 @@ pub fn get_default_ee_log_path() -> PathBuf {
         .join("EE.log")
 }
 
+pub const AUTO_CAPTURE_DELAY: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewardEvent {
+    Ready,
+    Closed,
+}
+
+#[derive(Default)]
+struct RewardLog {
+    state: Option<RewardEvent>,
+}
+
+impl RewardLog {
+    fn event(&mut self, line: &str) -> Option<RewardEvent> {
+        // The generic countdown also closes at the *start* of reward selection.
+        // UI creation and Pause countdown done precede reward data by seconds.
+        let message = line.split_once("ProjectionRewardChoice.lua: ")?.1;
+        let event = if message.trim() == "Got rewards" {
+            RewardEvent::Ready
+        } else if matches!(
+            message.trim(),
+            "Selection countdown done"
+                | "Reward choice force closed"
+                | "Relic reward screen shut down"
+        ) {
+            RewardEvent::Closed
+        } else {
+            return None;
+        };
+        if self.state == Some(event) {
+            return None;
+        }
+        self.state = Some(event);
+        Some(event)
+    }
+}
+
 pub fn log_watcher(
     file: impl AsRef<Path>,
     activate: impl Fn(),
     deactivate: impl Fn(),
 ) -> anyhow::Result<()> {
-    debug!("Watching {}", file.as_ref().display());
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    let config = Config::default().with_poll_interval(Duration::from_millis(100));
-
     let path = std::env::current_dir()?.join(file.as_ref());
+    debug!("Watching reward events in {}", path.display());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut watcher = notify::RecommendedWatcher::new(tx, config)?;
-    watcher.watch(parent, RecursiveMode::NonRecursive)?;
+    // Snapshot before installing notifications; periodic reads also cover writes
+    // during watcher startup and missed/coalesced filesystem notifications.
     let mut tail = LogTail::at_end(&path)?;
-
+    let mut rewards = RewardLog::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let interval = Duration::from_millis(100);
+    let mut watcher = notify::RecommendedWatcher::new(tx, Config::default())?;
+    let mut watching = false;
+    let mut warned = false;
+    let mut poll_at = Instant::now() + interval;
     loop {
-        let event = rx.recv()??;
-
-        if !event.paths.iter().any(|event_path| event_path == &path) {
-            continue;
+        if !watching && parent.is_dir() {
+            match watcher.watch(parent, RecursiveMode::NonRecursive) {
+                Ok(()) => watching = true,
+                Err(error) if !warned => {
+                    warn!("EE.log notifications unavailable; using periodic reads: {error}");
+                    warned = true;
+                }
+                Err(_) => {}
+            }
         }
-
-        if !matches!(
-            event.kind,
-            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-        ) {
-            continue;
+        match rx.recv_timeout(poll_at.saturating_duration_since(Instant::now())) {
+            Ok(Ok(event)) => {
+                let relevant = event.paths.iter().any(|event_path| event_path == &path)
+                    && matches!(
+                        event.kind,
+                        EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                    );
+                if !relevant && Instant::now() < poll_at {
+                    continue;
+                }
+                #[cfg(not(unix))]
+                if matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_)) {
+                    tail.reset();
+                }
+            }
+            Ok(Err(error)) => warn!("EE.log notification error; using periodic reads: {error}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("EE.log watcher disconnected")
+            }
         }
-        #[cfg(not(unix))]
-        if matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_)) {
-            tail.pos = 0;
-        }
+        let revision = tail.revision;
         let lines = tail.read_lines(&path)?;
-
-        let got_rewards = lines.iter().any(|line| {
-            line.contains("Pause countdown done")
-                || line.contains("Got rewards")
-                || line.contains("Created /Lotus/Interface/ProjectionRewardChoice.swf")
-        });
-
-        if got_rewards {
-            debug!("Watcher pos = {:?}", tail.pos);
-            debug!("Activating");
-
-            activate();
+        poll_at = Instant::now() + interval;
+        if revision != tail.revision {
+            if rewards.state == Some(RewardEvent::Ready) {
+                deactivate();
+            }
+            rewards = RewardLog::default();
         }
-
-        let reward_selected = lines.iter().any(|line| {
-            line.contains("Countdown timer expired")
-                || line.contains("Relic timer closed")
-                || line.contains("Selection countdown done")
-        });
-
-        if reward_selected {
-            debug!("Watcher pos = {:?}", tail.pos);
-            debug!("Deactivating");
-            deactivate();
+        // Preserve log order, even when several transitions arrive in one write.
+        for line in lines {
+            if let Some(event) = rewards.event(&line) {
+                debug!("EE.log reward event: {event:?} (offset {})", tail.pos);
+                match event {
+                    RewardEvent::Ready => activate(),
+                    RewardEvent::Closed => deactivate(),
+                }
+            }
         }
     }
 }
@@ -81,11 +129,21 @@ pub fn log_watcher(
 #[derive(Default)]
 struct LogTail {
     pos: u64,
+    revision: u64,
     #[cfg(unix)]
     identity: Option<(u64, u64)>,
 }
 
 impl LogTail {
+    fn reset(&mut self) {
+        self.pos = 0;
+        self.revision = self.revision.wrapping_add(1);
+        #[cfg(unix)]
+        {
+            self.identity = None;
+        }
+    }
+
     fn at_end(path: &Path) -> anyhow::Result<Self> {
         let mut tail = Self::default();
         match File::open(path) {
@@ -107,7 +165,13 @@ impl LogTail {
         let mut file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                *self = Self::default();
+                if self.pos != 0 {
+                    self.reset();
+                }
+                #[cfg(unix)]
+                if self.identity.is_some() {
+                    self.reset();
+                }
                 return Ok(Vec::new());
             }
             Err(error) => return Err(error.into()),
@@ -117,12 +181,13 @@ impl LogTail {
         {
             let identity = Some((metadata.dev(), metadata.ino()));
             if self.identity != identity {
-                self.pos = 0;
+                self.reset();
                 self.identity = identity;
             }
         }
         if metadata.len() < self.pos {
             self.pos = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
         file.seek(SeekFrom::Start(self.pos))?;
         let mut appended = Vec::new();
@@ -146,6 +211,79 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn reward_events(log: &mut RewardLog, lines: &[&str]) -> Vec<RewardEvent> {
+        lines.iter().filter_map(|line| log.event(line)).collect()
+    }
+
+    #[test]
+    fn real_reward_cycle_ignores_countdown_closes_and_waits_for_reward_data() {
+        // Sanitized event order from the reported EE.log. The generic countdown
+        // closes both before reward initialization and immediately before Got rewards.
+        let mut log = RewardLog::default();
+        assert!(
+            reward_events(
+                &mut log,
+                &[
+                    "100.000 Sys [Info]: Created /Lotus/Interface/ProjectionRewardChoice.swf",
+                    "105.000 Script [Info]: ProjectionsCountdown.lua: Countdown timer expired",
+                    "105.000 Script [Info]: ProjectionsCountdown.lua: Relic timer closed",
+                    "105.000 Script [Info]: ProjectionRewardChoice.lua: Pause countdown done",
+                    "105.010 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized",
+                ]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            reward_events(
+                &mut log,
+                &[
+                    "105.350 Script [Info]: ProjectionsCountdown.lua: Relic timer closed",
+                    "105.350 Script [Info]: ProjectionRewardChoice.lua: Got rewards\r",
+                    "105.350 Script [Info]: ProjectionRewardChoice.lua: Got rewards",
+                ]
+            ),
+            [RewardEvent::Ready]
+        );
+        assert_eq!(
+            reward_events(
+                &mut log,
+                &[
+                    "120.350 Script [Info]: ProjectionsCountdown.lua: Countdown timer expired",
+                    "120.350 Script [Info]: ProjectionsCountdown.lua: Relic timer closed",
+                    "120.350 Script [Info]: ProjectionRewardChoice.lua: Selection countdown done",
+                    "120.350 Script [Info]: ProjectionRewardChoice.lua: Relic reward screen shut down",
+                ]
+            ),
+            [RewardEvent::Closed]
+        );
+    }
+
+    #[test]
+    fn batched_cycles_preserve_order_and_duplicate_markers_are_idempotent() {
+        let mut log = RewardLog::default();
+        assert_eq!(
+            reward_events(
+                &mut log,
+                &[
+                    "ProjectionRewardChoice.lua: Got rewards",
+                    "ProjectionRewardChoice.lua: Selection countdown done",
+                    "ProjectionRewardChoice.lua: Relic reward screen shut down",
+                    "ProjectionRewardChoice.lua: Got rewards",
+                ]
+            ),
+            [RewardEvent::Ready, RewardEvent::Closed, RewardEvent::Ready]
+        );
+        assert!(reward_events(&mut log, &["ProjectionRewardChoice.lua: Got rewards"]).is_empty());
+        assert_eq!(
+            reward_events(
+                &mut log,
+                &["ProjectionRewardChoice.lua: Reward choice force closed"]
+            ),
+            [RewardEvent::Closed]
+        );
+        assert!(reward_events(&mut log, &["OtherScript.lua: Got rewards"]).is_empty());
+    }
 
     fn temp_file() -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);

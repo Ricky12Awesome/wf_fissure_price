@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, Rgb, RgbImage};
 use log::{debug, error};
 use palette::{FromColor, Hsl, Srgb};
 use tesseract::{PageSegMode, Tesseract};
@@ -138,66 +138,146 @@ fn captured_theme(
 
 #[derive(Debug)]
 pub struct HeaderDetection {
+    /// A name is reported only when the text colors distinguish it from others.
     pub theme: Option<String>,
+    pub candidates: Vec<String>,
     pub text: String,
     pub distance: usize,
 }
 
-/// Run the theme-threshold example against the live menu header. The crop is
-/// the same 250,60 / 900x60 rectangle at 1440p used by generate_theme_images.rs.
+fn rgb_distance(a: Rgb<u8>, b: Rgb<u8>) -> u32 {
+    a.0.iter()
+        .zip(b.0)
+        .map(|(a, b)| u32::from(a.abs_diff(b)))
+        .sum()
+}
+
+/// Find repeated stroke interiors, rather than the most common background color.
+/// Text differs from the background on both sides of a thin stroke; a smooth
+/// gradient does not. Both light and dark lettering are supported.
+fn header_text_color(header: &RgbImage, left: u32, right: u32, scale: f32) -> Option<Rgb<u8>> {
+    let radius = (4.0 * scale).round().max(2.0) as u32;
+    if right - left <= radius * 2 || header.height() <= radius * 2 {
+        return None;
+    }
+    let mut colors = HashMap::<[u8; 3], usize>::new();
+    for y in radius..header.height() - radius {
+        for x in left + radius..right - radius {
+            let pixel = *header.get_pixel(x, y);
+            // Gaps between neighboring letters can also look like thin strokes.
+            // Reject colors that continue into the blank top/bottom margins,
+            // including a solid background behind resampled, nonuniform text.
+            if rgb_distance(pixel, *header.get_pixel(x, 0)) < 24
+                || rgb_distance(pixel, *header.get_pixel(x, header.height() - 1)) < 24
+            {
+                continue;
+            }
+            let horizontal = (
+                header.get_pixel(x - radius, y),
+                header.get_pixel(x + radius, y),
+            );
+            let vertical = (
+                header.get_pixel(x, y - radius),
+                header.get_pixel(x, y + radius),
+            );
+            if [horizontal, vertical].iter().any(|(a, b)| {
+                let contrast = rgb_distance(pixel, **a).min(rgb_distance(pixel, **b));
+                contrast >= 72 && rgb_distance(**a, **b) * 100 < contrast * 65
+            }) {
+                *colors.entry(pixel.0).or_default() += 1;
+            }
+        }
+    }
+    colors
+        .into_iter()
+        .filter(|(_, count)| *count >= (12.0 * scale * scale).max(3.0) as usize)
+        .max_by_key(|(color, count)| (*count, *color))
+        .map(|(color, _)| Rgb(color))
+}
+
+fn header_theme_candidates(primary: Rgb<u8>, secondary: Rgb<u8>) -> Vec<String> {
+    let mut scores = DEFAULT_THEMES
+        .iter()
+        .map(|theme| {
+            let score = primary_color_difference(theme.primary, primary)
+                + primary_color_difference(theme.secondary, secondary);
+            (theme, score)
+        })
+        .collect::<Vec<_>>();
+    scores.sort_by(|(a, sa), (b, sb)| sa.total_cmp(sb).then_with(|| a.name.cmp(&b.name)));
+    let best = scores[0].1;
+    // HDR can shift colors considerably, but a remote nearest neighbor is not
+    // evidence of a theme. Keep close alternatives instead of breaking ties by
+    // OCR quality: identical letters cannot distinguish similarly colored themes.
+    if best > 0.85 {
+        return vec![];
+    }
+    let next = scores[1].1;
+    let decisive = next - best >= 0.15 || (best <= 0.025 && next - best >= 0.05);
+    let mut candidates = scores
+        .into_iter()
+        .take_while(|(_, score)| *score <= best + if decisive { 0.0 } else { 0.2 })
+        .map(|(theme, _)| theme.name.to_string())
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates
+}
+
+/// Recognize only the title after the '+' and identify its primary/accent text
+/// colors. OCR validates the menu text; it is not a vote for a particular theme.
 pub fn detect_header_theme(image: &DynamicImage, scale: f32) -> crate::Result<HeaderDetection> {
     let _session = OcrSession::default();
     let start = Instant::now();
-    let header = header_crop(image, scale).ok_or(crate::Error::InvalidImageFormat)?;
-    let color_guess = DEFAULT_THEMES.detect_theme(image, scale);
-    let expected = normalize_string("CUSTOMIZE UI THEME/THEME").to_ascii_uppercase();
-    let mut best = HeaderDetection {
-        theme: None,
-        text: String::new(),
-        distance: usize::MAX,
-    };
-    // Try the sampled theme first. An exact match then needs only one OCR pass;
-    // otherwise retain the full search and the original color-based tie break.
-    let candidates = color_guess.into_iter().chain(
-        DEFAULT_THEMES
-            .iter()
-            .filter(|theme| !color_guess.is_some_and(|guess| guess.name == theme.name)),
-    );
-    let mut attempts = 0;
-    for theme in candidates {
-        let filter = captured_theme(theme, image, scale, color_guess);
-        let (filtered, _) = filter.filter(header.clone());
-        let text = image_to_string(&filtered.into())?;
-        attempts += 1;
-        let distance =
-            levenshtein::levenshtein(&expected, &normalize_string(&text).to_ascii_uppercase());
-        debug!(
-            "Theme test [{}]: OCR {text:?}, distance {distance}",
-            theme.name
-        );
-        // Several themes share text colors. Use the sampled UI chromaticity to
-        // break equal OCR scores rather than favoring the first white theme.
-        if distance < best.distance
-            || (distance == best.distance && color_guess.is_some_and(|t| t.name == theme.name))
+    let header = header_crop(image, scale)
+        .ok_or(crate::Error::InvalidImageFormat)?
+        .to_rgb8();
+    let split = header.width() * 3 / 4;
+    let primary = header_text_color(&header, 0, split, scale);
+    let secondary = header_text_color(&header, split, header.width(), scale);
+    let mut filtered = header.clone();
+    for pixel in filtered.pixels_mut() {
+        *pixel = if [primary, secondary]
+            .into_iter()
+            .flatten()
+            .any(|color| rgb_distance(*pixel, color) <= 96)
         {
-            best = HeaderDetection {
-                theme: Some(theme.name.to_string()),
-                text,
-                distance,
-            };
-        }
-        if best.distance == 0 {
-            break;
-        }
+            FILTER_FOREGROUND
+        } else {
+            FILTER_BACKGROUND
+        };
     }
-    if best.distance > expected.len() / 5 {
-        best.theme = None;
-    }
+    let text = if primary.is_some() || secondary.is_some() {
+        image_to_string(&filtered.into())?
+    } else {
+        String::new()
+    };
+    let expected = normalize_string("CUSTOMIZE UI THEME/THEME").to_ascii_uppercase();
+    let distance =
+        levenshtein::levenshtein(&expected, &normalize_string(&text).to_ascii_uppercase());
+    let candidates = match (primary, secondary) {
+        (Some(primary), Some(secondary)) if distance <= expected.len() / 5 => {
+            header_theme_candidates(primary, secondary)
+        }
+        _ => vec![],
+    };
+    let theme = if candidates.len() == 1 {
+        Some(candidates[0].clone())
+    } else {
+        None
+    };
     debug!(
-        "Theme test timing: {attempts} filters/OCR passes in {:.2} ms",
+        "Theme test colors: primary={primary:?}, accent={secondary:?}, candidates={candidates:?}"
+    );
+    debug!(
+        "Theme test timing: text sampling/OCR {:.2} ms",
         start.elapsed().as_secs_f64() * 1000.0
     );
-    Ok(best)
+    Ok(HeaderDetection {
+        theme,
+        candidates,
+        text,
+        distance,
+    })
 }
 
 pub fn filter_and_separate_parts_from_part_box(
@@ -428,4 +508,26 @@ pub fn reward_image_to_items_scaled<'a>(
         start.elapsed().as_secs_f64() * 1000.0
     );
     Ok((result, theme))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_palette_pairs_remain_identifiable_including_white_primaries() {
+        for theme in DEFAULT_THEMES.iter() {
+            let color = |hsl| {
+                let rgb: Srgb<u8> = Srgb::from_color(hsl).into_format();
+                Rgb([rgb.red, rgb.green, rgb.blue])
+            };
+            assert_eq!(
+                header_theme_candidates(color(theme.primary), color(theme.secondary)),
+                [theme.name.to_string()],
+                "{}",
+                theme.name
+            );
+        }
+        assert!(header_theme_candidates(Rgb([0; 3]), Rgb([0; 3])).is_empty());
+    }
 }

@@ -26,8 +26,9 @@ def wait_for(check, description):
 
 def region_frame(pixels, request, theme_only=False):
     # Physical coordinates at 1080p; production keeps a rounding margin too.
-    regions = [(104, 85, 3, 3), (187, 45, 676, 45)]
+    regions = [(187, 45, 676, 45)]
     if not theme_only:
+        regions.insert(0, (104, 85, 3, 3))
         regions.append((480, 412, 960, 48))
     message = bytearray(b"WFF2" + struct.pack("<IIQI", 1920, 1080, request, len(regions)))
     for x, y, w, h in regions:
@@ -100,6 +101,72 @@ def game(fixture):
     temp.write_bytes(region_frame((fixture / "pixels.rgba").read_bytes(), request))
     temp.replace(session / f"frame-{pid}")
     wait_for(lambda: hud_path.exists() and struct.unpack("<6I", hud_path.read_bytes()[4:28])[2:4] == (960, 120), "reward HUD after theme test")
+
+    # Create EE.log's directory after watcher startup, as a launcher can do.
+    ee_log = Path(os.environ["XDG_DATA_HOME"]) / "Steam/steamapps/compatdata/230410/pfx/drive_c/users/steamuser/AppData/Local/Warframe/EE.log"
+    ee_log.parent.mkdir(parents=True)
+    def append_log(*messages):
+        with ee_log.open("a") as log:
+            for message in messages:
+                log.write("123.000 Script [Info]: " + message + "\n")
+
+    def capture_request():
+        value = capture_path.read_text() if capture_path.exists() else "0"
+        return int(value) if value != "0" else 0
+
+    def send_reward_frame(request):
+        temp.write_bytes(region_frame((fixture / "pixels.rgba").read_bytes(), request))
+        temp.replace(session / f"frame-{pid}")
+        wait_for(hud_path.exists, "automatic reward HUD")
+
+    append_log("ProjectionRewardChoice.lua: Relic reward screen shut down")
+    wait_for(lambda: not hud_path.exists() and not capture_request(), "log-driven close")
+    append_log(
+        "Created /Lotus/Interface/ProjectionRewardChoice.swf",
+        "ProjectionsCountdown.lua: Countdown timer expired",
+        "ProjectionsCountdown.lua: Relic timer closed",
+        "ProjectionRewardChoice.lua: Pause countdown done",
+    )
+    time.sleep(0.25)
+    assert not capture_request(), "UI creation is not reward readiness"
+    started = time.monotonic()
+    append_log("ProjectionsCountdown.lua: Relic timer closed", "ProjectionRewardChoice.lua: Got rewards")
+    request = wait_for(capture_request, "automatic reward capture after data is ready")
+    assert time.monotonic() - started >= 1.45, "automatic 1.5-second delay was shortened"
+    send_reward_frame(request)
+    append_log("ProjectionRewardChoice.lua: Got rewards", "ProjectionsCountdown.lua: Relic timer closed")
+    time.sleep(0.25)
+    assert hud_path.exists() and capture_request() == request, "duplicate/generic timers cleared the HUD"
+    append_log("ProjectionRewardChoice.lua: Selection countdown done", "ProjectionRewardChoice.lua: Relic reward screen shut down")
+    wait_for(lambda: not hud_path.exists() and not capture_request(), "reward selection closes HUD")
+
+    # Selection can close while the deliberate delay is still running.
+    append_log("ProjectionRewardChoice.lua: Got rewards")
+    time.sleep(0.2)
+    append_log("ProjectionRewardChoice.lua: Reward choice force closed")
+    time.sleep(1.7)
+    assert not hud_path.exists() and not capture_request(), "stale delayed capture survived selection close"
+
+    # A close for the old screen followed by a new ready marker in one write
+    # must leave the new screen scheduled, regardless of notification batching.
+    append_log("ProjectionRewardChoice.lua: Selection countdown done", "ProjectionRewardChoice.lua: Got rewards")
+    request = wait_for(capture_request, "new cycle after batched close/open")
+    send_reward_frame(request)
+    append_log("ProjectionRewardChoice.lua: Selection countdown done")
+    wait_for(lambda: not hud_path.exists() and not capture_request(), "second automatic cycle closes")
+
+    # Manual actions supersede a pending automatic request, including close.
+    log_path = Path(os.environ["WFFP_LOG_FILE"])
+    scheduled = log_path.read_text().count("Automatic reward capture scheduled")
+    append_log("ProjectionRewardChoice.lua: Got rewards")
+    wait_for(lambda: log_path.read_text().count("Automatic reward capture scheduled") > scheduled, "automatic scheduling before manual action")
+    toggle_path.write_text("5")
+    request = wait_for(capture_request, "manual capture during automatic delay")
+    send_reward_frame(request)
+    toggle_path.write_text("6")
+    wait_for(lambda: not hud_path.exists() and not capture_request(), "manual close during automatic delay")
+    time.sleep(1.7)
+    assert not hud_path.exists() and not capture_request(), "automatic delay overrode manual close"
     return 37
 
 
@@ -157,7 +224,9 @@ def main():
         assert "game stdout is preserved" not in logs and "game stderr is preserved" not in logs
         session = Path((fixture / "session-path").read_text())
         assert not session.exists(), "session not cleaned up"
-        assert not (fixture / "data").exists(), "game mode registered a desktop portal"
+        assert not (fixture / "data/applications").exists(), "game mode registered a desktop portal"
+        assert "Automatic reward capture requested:" in logs, logs
+        assert "Automatic reward capture cancelled by manual action" in logs, logs
 
         # Logger setup must fail clearly before starting any game.
         result = subprocess.run([launcher, "--log", "missing/log.txt", "--", "not-a-game"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
@@ -172,7 +241,7 @@ def main():
 
         result = subprocess.run([launcher, "--verbose"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
         assert result.returncode == 2 and "Configuration:" in result.stderr, result.stderr
-    print("Headless game service, OCR, logging, shortcut toggles, argv, cleanup and exit status passed.")
+    print("Headless game service, automatic reward cycles, OCR, logging, shortcuts, argv and cleanup passed.")
     return 0
 
 

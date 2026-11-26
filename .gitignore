@@ -9,4 +9,10 @@ filtered_items.json
 !lib/tests/fixtures/zephyr-hdr-header.png
 !lib/tests/fixtures/stalker-hdr-header.png
 !lib/tests/fixtures/pom2-hdr-header.png
+!lib/tests/fixtures/legacy-header.png
+!lib/tests/fixtures/lunar-header.png
+!lib/tests/fixtures/deadlock-a-header.png
+!lib/tests/fixtures/deadlock-b-header.png
+!lib/tests/fixtures/deadlock-c-header.png
+!lib/tests/fixtures/lotus-header.png
 .idea

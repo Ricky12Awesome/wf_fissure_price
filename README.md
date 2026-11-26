@@ -80,9 +80,24 @@ with Proton games rendered through DXVK or VKD3D-Proton. Native OpenGL and
 Windows-native Direct3D backends are not implemented.
 
 Press **Home** to capture/recognize rewards; press it again to close the HUD.
+On X11/Xwayland, the layer temporarily hides the cursor without moving it for
+both reward and F8 theme captures. It lets already-rendered swapchain images pass
+before reading a fresh frame, then restores visibility after readback (before OCR
+finishes). Cancellation and capture errors also restore it. A 250 ms watchdog
+restores it if rendering pauses; capture proceeds normally when hiding is
+unavailable or times out. Native Wayland surfaces currently have no cursor-hiding
+implementation. Desktop screenshot-portal capture is unchanged.
 The EE.log watcher also triggers capture/close when the default Steam Warframe
 log exists. Automatic activation retains a deliberate 1.5-second delay for the
 reward screen to appear; hotkey activation skips that delay.
+The delay starts at `ProjectionRewardChoice.lua: Got rewards`, when reward data
+is ready. Generic countdown expiration/closure and early UI-creation messages
+do not trigger or dismiss the HUD. Reward selection completion, force-close, or
+screen shutdown closes it. Duplicate markers are ignored and batched transitions
+are processed in log order. In game mode, selection close and manual shortcuts
+cancel a pending delayed activation; the delay does not block log watching.
+The watcher also handles logs/directories created after startup and periodically
+checks appended lines if filesystem notifications are missed.
 X11/Xwayland shortcuts are observed inside the game without grabbing
 keys; modifiers such as `Ctrl+Home` work. For native Wayland surfaces, `auto`
 switches to the global-shortcut portal, which may require the compositor's normal
@@ -91,11 +106,14 @@ disables shortcuts. Gamescope's Xwayland display is queried inside the game, not
 from the CLI's outer desktop environment.
 
 Press **F8** on **Options → Interface → Customize UI Theme → Theme** to toggle a
-theme/OCR test overlay. It crops only the top menu header, tries the theme filters
-against `CUSTOMIZE UI THEME/THEME` like `examples/theme_threshold.rs`, and displays
-the detected theme, OCR text and match distance. RGB proportions break equal OCR
-scores between themes with similar text colors. The sampled theme is tested
-first, and an exact header match stops the search. Press F8 again to close it;
+theme/OCR test overlay. It crops only the title after the `+`, samples repeated
+letter strokes separately in the main title and accent-colored suffix, and runs
+one OCR pass against `CUSTOMIZE UI THEME/THEME`. The avatar/reference patch and
+background elsewhere on screen do not select the diagnostic theme. Theme names
+are scored using both text colors; recognizing the same letters with different
+filters is not evidence of a theme. Similar or HDR-clipped colors are reported
+as **Ambiguous**, with candidate names, rather than choosing an arbitrary winner.
+Press F8 again to close it;
 Home continues to capture rewards. Set `--test-shortcut-trigger Ctrl+F8` to change
 the test key. Both shortcuts use the selected X11/portal method and are disabled
 by `--game-shortcut none`. The test overlay uses the same Vulkan capture and HUD
@@ -150,11 +168,13 @@ Protected, shared-present, unsupported-format or non-transferable swapchains are
 left untouched and reported in the terminal.
 
 Build dependencies: Rust, a C++17 compiler, CMake, Vulkan headers/loader,
-`glslangValidator`, libX11 development files, and the existing Tesseract/Leptonica
-and EGL dependencies. Install an English Tesseract model and DejaVu Sans, or set
+`glslangValidator`, libX11 and libxcb/xcb-xfixes development files, pkg-config,
+and the existing Tesseract/Leptonica and EGL dependencies. Install an English
+Tesseract model and DejaVu Sans, or set
 `--game-font /path/to/font.ttf`. `--with-32` additionally needs the multilib C++
-toolchain and 32-bit libX11/Vulkan libraries; the CLI remains 64-bit. Install under
-a path visible inside Steam's runtime, such as `~/.local`; host `/usr` installations
+toolchain and 32-bit libX11, libxcb/xcb-xfixes and Vulkan libraries; the CLI remains
+64-bit. Install under a path visible inside Steam's runtime, such as `~/.local`;
+host `/usr` installations
 may need Steam runtime/container packaging. Flatpak Steam needs its own accessible
 layer and CLI installation. `--game-layer-dir` / `WFFP_LAYER_DIR` select a manifest
 directory for development or custom packaging. `WFFP_CLI` overrides the shell
@@ -192,7 +212,7 @@ to an explicit output directory.
 
 The normal visible-HUD path stays on the GPU and only copies the HUD rectangle.
 OCR capture reads back only the reward-name strip, menu header and theme reference
-sample; theme-test capture omits the reward strip. These regions retain their
+sample; theme-test capture includes only the title. These regions retain their
 original physical pixels and coordinates, including at fractional UI scales and
 ultrawide resolutions. The compact `WFF2` frame message carries original frame
 dimensions/request, a region count, and each region's x/y/width/height followed by

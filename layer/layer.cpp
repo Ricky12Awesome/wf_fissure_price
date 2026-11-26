@@ -1,5 +1,6 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include "pixels.hpp"
+#include "cursor.hpp"
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <chrono>
@@ -17,6 +18,7 @@
 #include <unistd.h>
 #include <vector>
 #include <vulkan/vk_layer.h>
+#include <xcb/xfixes.h>
 #include "composite.hpp"
 
 namespace wffp {
@@ -164,6 +166,65 @@ void log(const char *s) {
             std::fclose(out);
         }
 }
+// Use a separate XCB connection so the timeout can restore the cursor without
+// touching the game's Xlib connection or requiring XInitThreads in the game.
+class X11CaptureCursor {
+    xcb_connection_t *connection = nullptr;
+    xcb_window_t root = XCB_NONE;
+    bool initialized = false;
+
+  public:
+    ~X11CaptureCursor() {
+        if (connection)
+            xcb_disconnect(connection);
+    }
+    bool hide() {
+        if (!initialized) {
+            initialized = true;
+            const char *display = getenv("DISPLAY");
+            if (!display || !*display)
+                return false;
+            int screen = 0;
+            connection = xcb_connect(display, &screen);
+            if (xcb_connection_has_error(connection)) {
+                log("cursor hiding unavailable: cannot connect to the game's X11 display");
+                return false;
+            }
+            const auto *extension = xcb_get_extension_data(connection, &xcb_xfixes_id);
+            if (!extension || !extension->present)
+                return false;
+            auto cookie = xcb_xfixes_query_version(connection, 4, 0);
+            auto *version = xcb_xfixes_query_version_reply(connection, cookie, nullptr);
+            bool supported = version && version->major_version >= 4;
+            std::free(version);
+            if (!supported)
+                return false;
+            auto screens = xcb_setup_roots_iterator(xcb_get_setup(connection));
+            for (int i = 0; i < screen && screens.rem; ++i)
+                xcb_screen_next(&screens);
+            if (!screens.rem)
+                return false;
+            root = screens.data->root;
+        }
+        if (!connection || root == XCB_NONE || xcb_connection_has_error(connection))
+            return false;
+        auto *error = xcb_request_check(connection, xcb_xfixes_hide_cursor_checked(connection, root));
+        bool success = !error && !xcb_connection_has_error(connection);
+        std::free(error);
+        if (success && getenv("WFFP_TIMINGS"))
+            log("Cursor hidden for capture");
+        return success;
+    }
+    void show() {
+        xcb_xfixes_show_cursor(connection, root);
+        xcb_flush(connection);
+        if (getenv("WFFP_TIMINGS"))
+            log("Cursor restored after capture or timeout");
+    }
+};
+X11CaptureCursor x11_capture_cursor;
+CaptureCursor capture_cursor([] { return x11_capture_cursor.hide(); },
+                             [] { x11_capture_cursor.show(); });
 uint64_t read_counter(const std::string &path) {
     uint64_t n = 0;
     std::ifstream(path) >> n;
@@ -239,10 +300,13 @@ std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request)
         if (right > left && bottom > top)
             regions.push_back({left, top, right - left, bottom - top});
     };
-    // Both OCR modes use the primary reference and header accent calibration.
-    add(std::floor(105.f * scale) - 1.f, std::floor(85.f * scale), 3.f, 3.f);
+    bool theme_test = read_counter(file("test-capture")) == request;
+    // The theme test samples the title's actual letter strokes. Rewards still
+    // need the separate primary reference when the menu title is absent.
+    if (!theme_test)
+        add(std::floor(105.f * scale) - 1.f, std::floor(85.f * scale), 3.f, 3.f);
     add(187.5f * scale, 45.f * scale, 675.f * scale, 45.f * scale);
-    if (read_counter(file("test-capture")) != request)
+    if (!theme_test)
         add(s.extent.width / 2.f - 960.f * scale / 2.f,
             220.f * scale + 240.f * scale - 48.f * scale, 960.f * scale, 48.f * scale);
     return regions;
@@ -942,12 +1006,37 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
         return VK_ERROR_INITIALIZATION_FAILED;
     auto &q = qi->second;
     auto copy = *info;
-    if (wffp::session().empty())
+    if (wffp::session().empty()) {
+        wffp::capture_cursor.cancel();
         return q.device->QueuePresentKHR(queue, info);
+    }
     std::vector<VkSemaphore> signals;
     uint32_t wait_count = info->waitSemaphoreCount;
     const VkSemaphore *waits = info->pWaitSemaphores;
     uint64_t request = wffp::read_counter(wffp::file("capture"));
+    bool pending = false, x11_capture = false;
+    unsigned in_flight = 1;
+    for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+        auto it = wffp::swaps.find(info->pSwapchains[i]);
+        if (it == wffp::swaps.end())
+            continue;
+        auto &s = *it->second;
+        if (s.enabled && !q.protected_queue && request && request != s.last_capture &&
+            (q.device->families[q.family].queueFlags &
+             (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) &&
+            info->pImageIndices[i] < s.images.size()) {
+            pending = true;
+            x11_capture |= !s.wayland;
+            in_flight = std::max(in_flight, unsigned(s.images.size()));
+        }
+    }
+    bool capture_ready = true;
+    if (pending && x11_capture)
+        capture_ready = wffp::capture_cursor.prepare(request, in_flight);
+    else if (!request)
+        wffp::capture_cursor.cancel();
+    wffp::RestoreCaptureCursor restore_cursor{
+        pending && x11_capture && capture_ready ? &wffp::capture_cursor : nullptr, request};
     for (uint32_t i = 0; i < info->swapchainCount; ++i) {
         auto it = wffp::swaps.find(info->pSwapchains[i]);
         if (it == wffp::swaps.end())
@@ -961,7 +1050,7 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
             info->pImageIndices[i] >= s.images.size())
             continue;
         auto hud = wffp::read_hud(s.extent);
-        bool capture = request && request != s.last_capture;
+        bool capture = capture_ready && request && request != s.last_capture;
         if (hud.pixels.empty() && !capture)
             continue;
         // Once any submit consumes the game's waits, subsequent swapchains run on this same queue.
@@ -975,7 +1064,8 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
             wait_count = 0;
             waits = nullptr;
             signals.push_back(signal);
-            s.last_capture = request;
+            if (capture)
+                s.last_capture = request;
         } catch (const wffp::VulkanError &e) {
             wffp::log(e.what());
             if (e.result == VK_ERROR_DEVICE_LOST)
@@ -995,6 +1085,7 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
             }
         }
     }
+    restore_cursor.restore();
     if (!signals.empty()) {
         copy.waitSemaphoreCount = signals.size();
         copy.pWaitSemaphores = signals.data();

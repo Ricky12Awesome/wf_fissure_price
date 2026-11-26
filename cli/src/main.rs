@@ -161,7 +161,7 @@ async fn run_program(args: Args) -> anyhow::Result<()> {
                     close_handle.store(true, Ordering::SeqCst);
                 }
 
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::thread::sleep(bin::watcher::AUTO_CAPTURE_DELAY);
 
                 watcher_callback();
             },

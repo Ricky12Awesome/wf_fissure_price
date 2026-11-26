@@ -13,6 +13,14 @@ color patch from the actual 2560×1440 OCR frame captured under HDR.
 desktop screenshot. Both preserve original dimensions and mask every other
 pixel black, including player, account, and currency details.
 
+`legacy-header.png`, `lunar-header.png`, `deadlock-{a,b,c}-header.png`, and
+`lotus-header.png` retain only the title after the `+` from the six reported
+2000×1125 screenshots, including the background behind the title. Everything
+outside that rectangle is black. They cover white/yellow HDR color ambiguity,
+three captures of the same Deadlock title against changing background effects,
+and cyan/white Lotus text previously mislabeled Conquera. The hovered/selected
+menu tile is not used as evidence by the detector.
+
 `zephyr-hdr-header.png`, `stalker-hdr-header.png`, and `pom2-hdr-header.png`
 retain the scaled top header and a small UI reference color patch from their
 provided 2000×1125 HDR screenshots. All other pixels are masked black.

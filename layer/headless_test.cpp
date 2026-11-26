@@ -297,8 +297,8 @@ int main() try {
                 std::ifstream theme_capture(wffp::pidfile("frame"), std::ios::binary);
                 std::vector<uint8_t> theme_bytes((std::istreambuf_iterator<char>(theme_capture)), {});
                 expect(theme_bytes.size() < bytes.size() &&
-                           wffp::le32(theme_bytes.data() + 20) == 2,
-                       "theme capture should omit reward pixels");
+                           wffp::le32(theme_bytes.data() + 20) == 1,
+                       "theme capture should contain only the title");
                 std::filesystem::remove(wffp::file("test-capture"));
                 d->families[family].queueFlags = flags;
                 vkDestroySemaphore(handle, gate, nullptr);
