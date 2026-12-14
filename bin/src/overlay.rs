@@ -130,19 +130,13 @@ impl<T: Renderer> OverlayRenderer<T> for Overlay<'_> {
 
             let y = fs * (offset_factor * 5.0);
             let text = "Vaulted: ";
-            let value = format!("{}", item.vaulted);
+            let value = item.vaulted_label();
             let offset = canvas.measure_text(y, fs, format!("{text}{value}"), &secondary)?;
 
             let offset = (pixel_single_reward_width - offset.width()) / 2.0;
             let avg = canvas.draw_text(offset + x, y, text, &primary, None)?;
 
-            canvas.draw_text(
-                offset + avg.width() + x,
-                y, //
-                &value,
-                &secondary,
-                None,
-            )?;
+            canvas.draw_text(offset + avg.width() + x, y, value, &secondary, None)?;
 
             if i as usize == self.items.len() - 1 {
                 continue;

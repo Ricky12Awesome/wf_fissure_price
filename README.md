@@ -34,6 +34,16 @@ Registration also works with `GTK_USE_PORTAL=1`.
 - https://api.warframestat.us/wfinfo/prices (Platinum)
 - https://api.warframestat.us/wfinfo/filtered_items (Ducats)
 
+At launch, `wffp-hud` checks `prices.json` and `filtered_items.json` in
+`$XDG_CACHE_HOME/wffp` (normally `~/.cache/wffp`). Each file is downloaded
+if missing or at least 48 hours old. The game session keeps that snapshot
+until the next launch.
+
+New Prime parts can appear in prices before the equipment list catches up.
+The HUD shows their platinum price and marks unknown ducat and vault data
+with `?`. If a name can't be matched, its column reads `Unrecognized` and
+other rewards stay in place. If no names match, the HUD stays hidden.
+
 
 ### Project Structure
 

@@ -361,10 +361,14 @@ pub fn filter_and_separate_parts_from_part_box(
 fn save_debug_image(name: &str, image: &RgbImage) {
     if let Some(dir) = std::env::var_os("WFFP_OCR_DEBUG_DIR") {
         let dir = std::path::PathBuf::from(dir);
+        let path = dir.join(name);
         if let Err(error) = std::fs::create_dir_all(&dir)
-            .and_then(|_| image.save(dir.join(name)).map_err(std::io::Error::other))
+            .and_then(|_| image.save(&path).map_err(std::io::Error::other))
         {
-            log::warn!("Failed to write OCR debug image: {error}");
+            debug!(
+                "Failed to write OCR debug image {}: {error}",
+                path.display()
+            );
         }
     }
 }
@@ -489,17 +493,33 @@ pub fn reward_image_to_items_scaled<'a>(
     theme: Option<&'a Theme>,
     scale: f32,
 ) -> crate::Result<(Vec<Item>, &'a Theme)> {
+    let (slots, theme) = reward_image_to_slots_scaled(items, image, theme, scale)?;
+    // Callers that require a complete row must never shift rewards to the left.
+    let items = slots
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    Ok((items, theme))
+}
+
+/// Preserve each on-screen position even when a reward can't be identified.
+pub fn reward_image_to_slots_scaled<'a>(
+    items: &Items,
+    image: DynamicImage,
+    theme: Option<&'a Theme>,
+    scale: f32,
+) -> crate::Result<(Vec<Option<Item>>, &'a Theme)> {
     let (text, theme) = reward_image_to_reward_names_scaled(image, None, theme, scale)?;
     let start = Instant::now();
 
-    let mut result = vec![];
+    let mut result = Vec::with_capacity(text.len());
     for item_og in text {
-        let Some(item) = items.find_item(&item_og) else {
+        let item = items.find_item(&item_og);
+        if let Some(item) = &item {
+            debug!("Matched OCR text {item_og:?} to {:?}", item.name);
+        } else {
             debug!("No reliable item match for OCR text: {item_og:?}");
-            return Ok((vec![], theme));
-        };
-
-        debug!("Matched OCR text {item_og:?} to {:?}", item.name);
+        }
         result.push(item);
     }
 

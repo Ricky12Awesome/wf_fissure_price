@@ -76,6 +76,13 @@ def game(fixture):
         assert x + w <= fw and y + h <= fh
         assert len(hud) == 28 + w * h * 4
         assert any(hud[28 + c::4] != bytes(len(hud[28 + c::4])) for c in range(3))
+        # A missing name gets only a header. The priced part after it must
+        # retain its own column even though it is absent from filtered_items.
+        def has_details(column):
+            return any(hud[28 + (y * w + x) * 4]
+                       for y in range(26, h)
+                       for x in range(column * 240, (column + 1) * 240))
+        assert [has_details(i) for i in range(4)] == [True, False, True, True]
         if toggle_count == 1:
             toggle_path.write_text("2")
             wait_for(lambda: not hud_path.exists() and capture_path.read_text() == "0", "toggle closes HUD")
@@ -179,7 +186,8 @@ def main():
     layer = Path(sys.argv[2] if len(sys.argv) > 2 else root / "target/layer").resolve()
     with tempfile.TemporaryDirectory(prefix="wffp-service-test-") as tmp:
         fixture = Path(tmp)
-        prices = [{"name": "Braton Prime Barrel", "custom_avg": 12}]
+        prices = [{"name": "Braton Prime Barrel", "custom_avg": 12},
+                  {"name": "Rauta Prime Stock", "custom_avg": 21.8}]
         filtered = {"errors": [], "relics": {k: {} for k in ["Lith", "Meso", "Neo", "Axi"]}, "ignored_items": {}, "eqmt": {"Test": {"type": "Primary", "vaulted": False, "parts": {"Braton Prime Barrel": {"ducats": 15}}}}}
         (fixture / "prices.json").write_text(json.dumps(prices))
         (fixture / "filtered.json").write_text(json.dumps(filtered))
@@ -188,8 +196,8 @@ def main():
         font_path = next(p for p in [Path("/usr/share/fonts/TTF/DejaVuSans.ttf"), Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")] if p.exists())
         font = ImageFont.truetype(str(font_path), 21)
         image.putpixel((105, 85), (255, 255, 255, 255))
-        for player in range(4):
-            text = "Braton Prime Barrel"
+        rewards = ["Braton Prime Barrel", "Mystery Reward", "Rauta Prime Stock", "Braton Prime Barrel"]
+        for player, text in enumerate(rewards):
             x = 480 + player * 240 + (240 - draw.textlength(text, font=font)) / 2
             draw.text((x, 433), text, font=font, fill="white")
         (fixture / "pixels.rgba").write_bytes(image.tobytes())
@@ -216,6 +224,7 @@ def main():
         assert logs.startswith("earlier run\n"), "existing log was truncated"
         assert "DEBUG lib::ocr" in logs and "Braton Prime Barrel" in logs, logs
         assert "Detected reward: Braton Prime Barrel" in logs, logs
+        assert "Detected reward: Rauta Prime Stock" in logs, logs
         assert "Theme test: detected=Equinox" in logs, logs
         assert "Reward timing:" in logs and "Theme test timing:" in logs, logs
         assert "Frame read/decode timing:" in logs and "OCR/HUD timing:" in logs, logs

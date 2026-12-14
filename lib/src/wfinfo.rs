@@ -129,7 +129,7 @@ pub struct Item {
     pub platinum: Option<f32>,
     pub ducats: Option<usize>,
     pub ignored: bool,
-    pub vaulted: bool,
+    pub vaulted: Option<bool>,
 }
 
 impl Item {
@@ -138,7 +138,7 @@ impl Item {
         platinum: Option<f32>,
         ducats: Option<usize>,
         ignored: bool,
-        vaulted: bool,
+        vaulted: impl Into<Option<bool>>,
     ) -> Self {
         Self {
             tokens: name.split_ascii_whitespace().map(str::to_owned).collect(),
@@ -146,9 +146,32 @@ impl Item {
             platinum,
             ducats,
             ignored,
-            vaulted,
+            vaulted: vaulted.into(),
         }
     }
+
+    pub fn vaulted_label(&self) -> &'static str {
+        match self.vaulted {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "?",
+        }
+    }
+}
+
+// The equipment feed omits "Blueprint" on these components. Keep the
+// blueprint for the whole item distinct from finished gear (e.g. Lex Prime).
+fn has_blueprint_alias(name: &str) -> bool {
+    matches!(
+        name.split_ascii_whitespace().next_back(),
+        Some("Chassis" | "Neuroptics" | "Systems" | "Harness" | "Wings")
+    )
+}
+
+fn part_key(name: &str) -> &str {
+    name.strip_suffix(" Blueprint")
+        .filter(|base| has_blueprint_alias(base))
+        .unwrap_or(name)
 }
 
 #[derive(Default, Debug, Clone)]
@@ -160,49 +183,47 @@ pub struct Items {
 
 impl Items {
     pub fn new(price_items: PriceItems, filtered_items: FilteredItems) -> Self {
-        if price_items.is_empty() {
-            return Self {
-                items: vec![],
-                min_len: 0,
-                max_len: 0,
-            };
-        }
-
-        let mut items = vec![];
-
         let FilteredItems {
             eqmt,
             ignored_items,
             ..
         } = filtered_items;
 
-        items.extend(
-            ignored_items
-                .into_keys()
-                .map(|name| Item::new(name, None, None, true, false)),
-        );
-
-        let eqmt = eqmt
-            .into_iter()
-            .flat_map(|(_, e)| e.parts.into_iter().map(move |item| (e.vaulted, item)));
-
-        for (vaulted, (name, item)) in eqmt {
-            let platinum = price_items
-                .iter() //
-                .filter(|item| !item.name.ends_with("Set"))
-                .find(|item| {
-                    item.name
-                        // some reason there is a single typo in prices api
-                        // "Kompressa Prime Receiver" turns into "Kompressa Prime Reciever"
-                        .replace("Reciever", "Receiver")
-                        .starts_with(&name)
-                })
-                .map(|item| item.custom_avg);
-
-            let item = Item::new(name, platinum, Some(item.ducats), false, vaulted);
-            items.push(item);
+        let mut parts = HashMap::new();
+        for equipment in eqmt.into_values() {
+            for (name, part) in equipment.parts {
+                let key = part_key(&name).to_owned();
+                let item = Item::new(name, None, Some(part.ducats), false, equipment.vaulted);
+                parts.insert(key, item);
+            }
+        }
+        for name in ignored_items.into_keys() {
+            let key = part_key(&name).to_owned();
+            parts.insert(key, Item::new(name, None, None, true, false));
         }
 
+        // Prices can include new Prime parts before filtered_items lists them.
+        // Join by part, never by prefix or by the price of the complete set.
+        for price in price_items {
+            if price.name.ends_with(" Set") {
+                continue;
+            }
+            let name = price.name.replace("Reciever", "Receiver");
+            let key = part_key(&name);
+            if let Some(item) = parts.get_mut(key) {
+                if !item.ignored {
+                    item.platinum = Some(price.custom_avg);
+                }
+            } else if name.contains(" Prime ") {
+                let key = key.to_owned();
+                parts.insert(
+                    key,
+                    Item::new(name, Some(price.custom_avg), None, false, None),
+                );
+            }
+        }
+
+        let items: Vec<_> = parts.into_values().collect();
         let min_len = items.iter().map(|item| item.name.len()).min().unwrap_or(0);
         let max_len = items.iter().map(|item| item.name.len()).max().unwrap_or(0);
 
@@ -223,7 +244,7 @@ impl Items {
 
     pub fn find_item(&self, item_name: &str) -> Option<Item> {
         fn strip_quantity_prefix(name: &str) -> &str {
-            let name = name.trim_start();
+            let name = name.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
             let count_len = name.bytes().take_while(u8::is_ascii_digit).count();
             let (count, rest) = name.split_at(count_len);
             if !count.bytes().any(|digit| digit != b'0') {
@@ -269,17 +290,17 @@ impl Items {
             }
 
             let mut display_names = vec![normalize(&item.name)];
-            if matches!(
-                item.tokens.last().map(String::as_str),
-                Some("Chassis" | "Neuroptics" | "Systems")
-            ) {
+            if has_blueprint_alias(&item.name) {
                 display_names.push(format!("{}blueprint", display_names[0]));
             }
 
             let score = display_names
                 .iter()
-                .map(|name| levenshtein::levenshtein(name, &item_name))
-                .filter(|score| *score <= item_name.len() / 5)
+                // Dropped letters should not also shrink the OCR error budget.
+                .filter_map(|name| {
+                    let score = levenshtein::levenshtein(name, &item_name);
+                    (score <= name.len().max(item_name.len()) / 5).then_some(score)
+                })
                 .min();
 
             let Some(score) = score else {
@@ -356,6 +377,87 @@ mod tests {
     }
 
     #[test]
+    fn prices_can_lead_the_equipment_feed_without_supplying_vault_or_ducat_data() {
+        let filtered = serde_json::from_value(serde_json::json!({
+            "errors": [],
+            "relics": {"Lith": {}, "Neo": {}, "Meso": {}, "Axi": {}},
+            "eqmt": {},
+            "ignored_items": {"Forma Blueprint": {}, "Sagek Prime Barrel": {}}
+        }))
+        .unwrap();
+        let prices = [
+            ("Rauta Prime Set", 106.0),
+            ("Rauta Prime Stock", 21.8),
+            ("Rauta Prime Receiver", 33.9),
+            ("Vitrica Prime Blade", 11.0),
+            ("Kullervo Prime Systems Blueprint", 19.0),
+            ("Sagek Prime Barrel", 5.0),
+            ("Gotva Prime", 10.0),
+        ]
+        .map(|(name, custom_avg)| PriceItem {
+            name: name.into(),
+            custom_avg,
+        });
+        let items = Items::new(prices.into(), filtered);
+        for (text, price) in [
+            ("Rauta Prime Stock", 21.8),
+            ("Rauta Prime Receiver |", 33.9),
+            ("Vitrica Prime Blade |", 11.0),
+            ("Kullervo Prithe Systems Blueprint", 19.0),
+        ] {
+            let item = items.find_item(text).unwrap();
+            assert_eq!(item.platinum, Some(price));
+            assert_eq!(item.ducats, None);
+            assert_eq!(item.vaulted, None);
+            assert_eq!(item.vaulted_label(), "?");
+        }
+        let ignored = items.find_item("Sagek Prime Barrel").unwrap();
+        assert!(ignored.ignored);
+        assert_eq!(ignored.platinum, None);
+        assert!(items.find_item("Rauta Prime Set").is_none());
+        assert!(items.find_item("Gotva Prime").is_none());
+    }
+
+    #[test]
+    fn merges_equipment_and_price_aliases_without_duplicate_or_prefix_matches() {
+        let filtered = serde_json::from_value(serde_json::json!({
+            "errors": [],
+            "relics": {"Lith": {}, "Neo": {}, "Meso": {}, "Axi": {}},
+            "eqmt": {"Test": {"type": "Warframes", "vaulted": true, "parts": {
+                "Caliban Prime Chassis": {"ducats": 15},
+                "Kompressa Prime Receiver": {"ducats": 45},
+                "Lex Prime": {},
+                "Lex Prime Blueprint": {"ducats": 25}
+            }}},
+            "ignored_items": {}
+        }))
+        .unwrap();
+        let prices = [
+            ("Caliban Prime Chassis Blueprint", 2.2),
+            ("Kompressa Prime Reciever", 6.0),
+            ("Lex Prime Blueprint", 4.0),
+        ]
+        .map(|(name, custom_avg)| PriceItem {
+            name: name.into(),
+            custom_avg,
+        });
+        let items = Items::new(prices.into(), filtered);
+        let chassis = items.find_item("Calibad P Chassis Blueprint").unwrap();
+        assert_eq!(chassis.name, "Caliban Prime Chassis");
+        assert_eq!(chassis.platinum, Some(2.2));
+        assert_eq!(chassis.ducats, Some(15));
+        assert_eq!(chassis.vaulted, Some(true));
+        let receiver = items.find_item("Kompressa Prime Receiver").unwrap();
+        assert_eq!(receiver.platinum, Some(6.0));
+        assert_eq!(receiver.ducats, Some(45));
+        assert_eq!(items.find_item("Lex Prime").unwrap().platinum, None);
+        assert_eq!(
+            items.find_item("Lex Prime Blueprint").unwrap().platinum,
+            Some(4.0)
+        );
+    }
+
+    #[test]
     fn matches_counted_forma_blueprint_quantities() {
         let items = catalog(&["Forma Blueprint"]);
         for name in [
@@ -363,6 +465,8 @@ mod tests {
             "2X Forma Blueprint",
             "2×Forma Blueprint",
             " 12 x Forma Blueprint",
+            "| 2 X Forma Blueprint",
+            "' 2 XForma Blueprint |",
         ] {
             assert_eq!(items.find_item(name).unwrap().name, "Forma Blueprint");
         }
@@ -424,7 +528,7 @@ mod tests {
             .expect("Arch-Melee parts should be available for lookup");
         assert_eq!(part.platinum, Some(10.0));
         assert_eq!(part.ducats, Some(45));
-        assert!(!part.vaulted);
+        assert_eq!(part.vaulted, Some(false));
         assert!(!part.ignored);
     }
 }

@@ -12,7 +12,7 @@ where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
     if !path.exists() {
-        debug!("does not exist, fetching data");
+        debug!("{} does not exist, fetching data", path.display());
         let t = update().await?;
 
         let file = std::fs::OpenOptions::new()
@@ -31,7 +31,7 @@ where
     let time = now.duration_since(modified)?;
 
     if time >= Duration::from_hours(48) {
-        debug!("out of date, fetching new data");
+        debug!("{} is out of date, fetching new data", path.display());
 
         let t = update().await?;
         let file = std::fs::OpenOptions::new()
@@ -43,7 +43,7 @@ where
 
         Ok(t)
     } else {
-        debug!("up to date, reading from cache");
+        debug!("{} is up to date, reading from cache", path.display());
         let file = std::fs::OpenOptions::new().read(true).open(path)?;
 
         let t = serde_json::from_reader(file)?;

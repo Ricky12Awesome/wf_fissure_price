@@ -385,8 +385,8 @@ fn render_hud(
         ArgDetectionMethod::Custom(t) => Some(t),
     };
     let (rewards, detected_theme) =
-        lib::ocr::reward_image_to_items_scaled(items, frame.image, detection, ui_scale)?;
-    if rewards.is_empty() {
+        lib::ocr::reward_image_to_slots_scaled(items, frame.image, detection, ui_scale)?;
+    if rewards.iter().all(Option::is_none) {
         return Ok(None);
     }
     let theme = theme.unwrap_or(detected_theme);
@@ -411,9 +411,17 @@ fn render_hud(
     let column = width as f32 / rewards.len() as f32;
     let best = rewards
         .iter()
+        .flatten()
         .filter_map(|i| i.platinum)
         .fold(0.0, f32::max);
     for (index, item) in rewards.iter().enumerate() {
+        let Some(item) = item else {
+            let label = "Unrecognized";
+            let size = 17.0 * scale;
+            let x = index as f32 * column + (column - text_width(font, label, size)) / 2.0;
+            draw_text(&mut panel, font, label, x, 6.0 * scale, size, primary);
+            continue;
+        };
         info!("Detected reward: {}", item.name);
         let lines = [
             item.name.clone(),
@@ -432,7 +440,7 @@ fn render_hud(
                     _ => "?".into(),
                 }
             ),
-            format!("Vaulted: {}", item.vaulted),
+            format!("Vaulted: {}", item.vaulted_label()),
         ];
         let mut size = 17.0 * scale;
         for line in &lines {
