@@ -153,6 +153,9 @@ int main() try {
         check(vkGetSwapchainImagesKHR(device, swap, &count, images.data()));
         auto session = std::filesystem::path(temp);
         std::ofstream(session / "capture") << (pass + 1);
+        auto choice = session / ("choice-" + std::to_string(getpid()));
+        std::filesystem::remove(choice);
+        std::ofstream(session / ("track-" + std::to_string(getpid()))) << (pass + 1) << " 4";
         for (unsigned frame = 0; frame < 4; ++frame) {
             VkSemaphoreCreateInfo seminfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             VkSemaphore acquired, rendered;
@@ -209,6 +212,9 @@ int main() try {
             auto capture_size = std::filesystem::file_size(captured);
             expect(capture_size >= 24 && capture_size < uint64_t(extent.width) * extent.height * 4 / 10,
                    "layer did not capture via present");
+            if (frame == 1)
+                expect(std::filesystem::file_size(choice) < capture_size,
+                       "missing compact relic choice capture during HUD presentation");
             // Enable a visible HUD for subsequent presents, testing hook semaphore reuse.
             std::vector<uint8_t> hud{'W', 'F', 'H', '1'};
             for (uint32_t value : {8u, 8u, 32u, 16u, extent.width, extent.height})

@@ -45,6 +45,55 @@ with `?`. If a name can't be matched, its column reads `Unrecognized` and
 other rewards stay in place. If no names match, the HUD stays hidden.
 
 
+### Reward cards and WFHelper
+
+The in-game and desktop overlays use the same themed cards. Equinox colors are
+sampled from its in-game theme menu. Labels and values use the theme's primary
+and secondary colors, with lightness adjusted for readability when needed.
+Only the highest-priced reward gets a thicker outline and a subtle background
+tint in the theme's accent color. Other cards keep their regular background
+and thin silver outlines. In the part row, the same accent marks the offered
+part, green marks parts with enough inventory, and silver marks missing parts.
+
+Each card shows platinum, ducats, ducats per platinum
+(D/P), vault status and the **SET** price from the same WFInfo snapshot. The
+set price comes from the complete set listing. A dash means a value is
+unavailable.
+
+When WFHelper is installed, WFFP reads
+`$XDG_CONFIG_HOME/WFHelper/api-helper/inventory.json` (normally
+`~/.config/WFHelper/api-helper/inventory.json`) on each reward capture.
+It reads the snapshot locally and never uploads or modifies it. Missing,
+unreadable or unmapped data shows as unknown and pricing still works.
+
+In **game mode**, leave the reward HUD open until the selection timer ends.
+WFFP reads the selected corner marker and remembers the chosen part for later
+rounds of the same mission, even with WFHelper’s relic overlay disabled. For
+example, choosing a Braton Prime Stock updates the stock count on a later
+Braton Prime Barrel card. A sync that already includes the stock will not count
+it twice. Mission start, extraction, abort and log replacement reset these
+in-memory counts. Desktop and offline captures use the WFHelper snapshot alone.
+
+This is a visual estimate. A last-instant switch can be missed. WFFP skips a
+pick if the reward or inventory count is unknown, the marker is ambiguous or
+stale, or the screen is force-closed. It never assumes you picked your own
+relic drop or the most valuable offer.
+
+- **Crafted** means the finished item is currently owned. **In foundry** means
+  its main blueprint is pending. **Not crafted** means neither is present.
+  Sold gear and mastery history do not count as ownership.
+- The fraction is owned / required for the offered part. Its icon is highlighted.
+  A check marks a built component
+  held separately from spare blueprints. Forma shows blueprints and built Forma.
+- Parts and currency icons are bundled, so rendering requires no image requests.
+
+The recipe mapping is generated with
+`python scripts/update-sets.py /path/to/warframe-items/data/json` from
+[WFCD warframe-items](https://github.com/WFCD/warframe-items/tree/fb450c77c528ad3d5530ab389a05fb0292f6f169/data/json).
+Component art comes from [WarframeStat](https://cdn.warframestat.us/img/GenericGunPrimeBarrel.png).
+Currency and Forma icons come from WFHelper. See `assets/WFCD-LICENSE` and
+`assets/WFHelper-LICENSE` for attribution.
+
 ### Project Structure
 
 * `./lib` is is the base and can be used in other projects
@@ -222,7 +271,10 @@ to an explicit output directory.
 
 The normal visible-HUD path stays on the GPU and only copies the HUD rectangle.
 OCR capture reads back only the reward-name strip, menu header and theme reference
-sample; theme-test capture includes only the title. These regions retain their
+sample. Theme-test capture includes only the title. During a tracked selection
+the layer also reads a small square at each card’s upper-right corner every
+150 ms for up to 20 seconds, without hiding the cursor or repeating OCR.
+These regions retain their
 original physical pixels and coordinates, including at fractional UI scales and
 ultrawide resolutions. The compact `WFF2` frame message carries original frame
 dimensions/request, a region count, and each region's x/y/width/height followed by

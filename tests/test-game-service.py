@@ -57,7 +57,21 @@ def game(fixture):
     hud_path = session / f"hud-{pid}"
     toggle_path = session / f"toggle-{pid}"
     capture_path = session / "capture"
+    inventory = Path(os.environ["XDG_CONFIG_HOME"]) / "WFHelper/api-helper/inventory.json"
+    inventory.parent.mkdir(parents=True)
     for toggle_count in [1, 3]:
+        # The second capture should see WFHelper update without a restart.
+        if toggle_count == 3:
+            inventory.write_text(json.dumps({
+                "Recipes": [], "MiscItems": [{
+                    "ItemType": "/Lotus/Types/Recipes/Weapons/WeaponParts/BratonPrimeBarrel",
+                    "ItemCount": 2,
+                }, {
+                    "ItemType": "/Lotus/Types/Recipes/Weapons/WeaponParts/BratonPrimeReceiver",
+                    "ItemCount": 1,
+                }],
+                "LongGuns": [{"ItemType": "/Lotus/Weapons/Tenno/Rifle/BratonPrime"}],
+            }))
         toggle_path.write_text(str(toggle_count))
         request = int(wait_for(lambda: str(toggle_count) if capture_path.exists() and capture_path.read_text() == str(toggle_count) else "", "capture request"))
         assert request == toggle_count, (request, toggle_count)
@@ -72,7 +86,7 @@ def game(fixture):
         hud = hud_path.read_bytes()
         assert hud[:4] == b"WFH1"
         x, y, w, h, fw, fh = struct.unpack("<6I", hud[4:28])
-        assert (fw, fh, w, h) == (1920, 1080, 960, 120), (fw, fh, w, h)
+        assert (fw, fh, w, h) == (1920, 1080, 960, 256), (fw, fh, w, h)
         assert x + w <= fw and y + h <= fh
         assert len(hud) == 28 + w * h * 4
         assert any(hud[28 + c::4] != bytes(len(hud[28 + c::4])) for c in range(3))
@@ -80,12 +94,37 @@ def game(fixture):
         # retain its own column even though it is absent from filtered_items.
         def has_details(column):
             return any(hud[28 + (y * w + x) * 4]
-                       for y in range(26, h)
+                       for y in range(50, h)
                        for x in range(column * 240, (column + 1) * 240))
         assert [has_details(i) for i in range(4)] == [True, False, True, True]
+        def section(x, y, width, height):
+            return b"".join(hud[28+(row*w+x)*4:28+(row*w+x+width)*4]
+                            for row in range(y, y+height))
+        # The Legacy theme's accent takes priority even for an owned reward.
+        accent = bytes((232, 213, 93, 255))
+        silver = bytes((120, 135, 154, 255))
+        green = bytes((111, 225, 175, 255))
+        # Measure away from the center tab on the highest-priced card.
+        assert section(60, 2, 1, 1) == silver  # Braton
+        assert section(60, 3, 1, 1) != silver
+        assert section(540, 2, 1, 3) == accent * 3  # Rauta, highest price
+        assert section(540, 5, 1, 1) != accent
+        assert section(600, 5, 1, 1) == accent  # center tab
+        # Only Rauta has a tinted fill. Both Braton cards retain the base color.
+        assert section(10, 55, 1, 1) == section(730, 55, 1, 1)
+        assert section(10, 55, 1, 1) != section(490, 55, 1, 1)
+        assert section(93, 150, 1, 1) == accent  # offered barrel
+        assert section(147, 150, 1, 1) == (green if toggle_count == 3 else silver)
+        status = section(15, 112, 210, 30)
+        parts = section(15, 148, 210, 65)
+        prices = section(15, 55, 210, 45)
         if toggle_count == 1:
+            initial = (status, parts, prices)
             toggle_path.write_text("2")
             wait_for(lambda: not hud_path.exists() and capture_path.read_text() == "0", "toggle closes HUD")
+        else:
+            assert status != initial[0] and parts != initial[1]
+            assert prices == initial[2]
 
     # Switch from a visible reward HUD to the independent theme diagnostic.
     test_toggle_path = session / f"test-toggle-{pid}"
@@ -107,7 +146,7 @@ def game(fixture):
     assert not (session / "test-capture").exists()
     temp.write_bytes(region_frame((fixture / "pixels.rgba").read_bytes(), request))
     temp.replace(session / f"frame-{pid}")
-    wait_for(lambda: hud_path.exists() and struct.unpack("<6I", hud_path.read_bytes()[4:28])[2:4] == (960, 120), "reward HUD after theme test")
+    wait_for(lambda: hud_path.exists() and struct.unpack("<6I", hud_path.read_bytes()[4:28])[2:4] == (960, 256), "reward HUD after theme test")
 
     # Create EE.log's directory after watcher startup, as a launcher can do.
     ee_log = Path(os.environ["XDG_DATA_HOME"]) / "Steam/steamapps/compatdata/230410/pfx/drive_c/users/steamuser/AppData/Local/Warframe/EE.log"
@@ -121,10 +160,29 @@ def game(fixture):
         value = capture_path.read_text() if capture_path.exists() else "0"
         return int(value) if value != "0" else 0
 
-    def send_reward_frame(request):
-        temp.write_bytes(region_frame((fixture / "pixels.rgba").read_bytes(), request))
+    def send_reward_frame(request, source="pixels.rgba"):
+        temp.write_bytes(region_frame((fixture / source).read_bytes(), request))
         temp.replace(session / f"frame-{pid}")
         wait_for(hud_path.exists, "automatic reward HUD")
+
+    def choice_frame(request, *selected):
+        assert (session / f"track-{pid}").read_text() == f"{request} 4"
+        message = bytearray(b"WFF2" + struct.pack("<IIQI", 1920, 1080, request, 4))
+        for slot in range(4):
+            right = 720 + 240 * slot
+            message.extend(struct.pack("<4I", right - 38, 218, 40, 40))
+            for y in range(-2, 38):
+                for x in range(38, -2, -1):
+                    marker = slot in selected and x >= 3 and y >= 3 and x + y <= 33
+                    message.extend(bytes((240, 206, 105, 255) if marker else (35, 27, 35, 255)))
+        temp.write_bytes(message)
+        temp.replace(session / f"choice-{pid}")
+
+    def stock_border():
+        # Owned stock on the first card (Braton Prime Barrel).
+        hud = hud_path.read_bytes()
+        start = 28 + (150 * 960 + 201) * 4
+        return hud[start:start+4]
 
     append_log("ProjectionRewardChoice.lua: Relic reward screen shut down")
     wait_for(lambda: not hud_path.exists() and not capture_request(), "log-driven close")
@@ -140,10 +198,19 @@ def game(fixture):
     append_log("ProjectionsCountdown.lua: Relic timer closed", "ProjectionRewardChoice.lua: Got rewards")
     request = wait_for(capture_request, "automatic reward capture after data is ready")
     assert time.monotonic() - started >= 1.45, "automatic 1.5-second delay was shortened"
-    send_reward_frame(request)
+    send_reward_frame(request, "stock.rgba")
+    assert stock_border() == silver
+    choice_frame(request, 2)  # initially on Rauta
     append_log("ProjectionRewardChoice.lua: Got rewards", "ProjectionsCountdown.lua: Relic timer closed")
     time.sleep(0.25)
     assert hud_path.exists() and capture_request() == request, "duplicate/generic timers cleared the HUD"
+    choice_frame(request, 3)  # switched to the Braton stock before expiry
+    # The UI vanishes before Proton flushes the selection event.
+    for _ in range(3):
+        time.sleep(0.15)
+        choice_frame(request)
+    wait_for(lambda: not (session / f"track-{pid}").exists(), "stop sampling after the screen disappears")
+    time.sleep(1)
     append_log("ProjectionRewardChoice.lua: Selection countdown done", "ProjectionRewardChoice.lua: Relic reward screen shut down")
     wait_for(lambda: not hud_path.exists() and not capture_request(), "reward selection closes HUD")
 
@@ -159,8 +226,34 @@ def game(fixture):
     append_log("ProjectionRewardChoice.lua: Selection countdown done", "ProjectionRewardChoice.lua: Got rewards")
     request = wait_for(capture_request, "new cycle after batched close/open")
     send_reward_frame(request)
+    assert stock_border() == green, "last pick missing from another reward in the same set"
+    before_sync = hud_path.read_bytes()
+    choice_frame(request, 0, 3)  # ambiguous, must not count a barrel
     append_log("ProjectionRewardChoice.lua: Selection countdown done")
     wait_for(lambda: not hud_path.exists() and not capture_request(), "second automatic cycle closes")
+
+    saved = inventory.read_text()
+    synced = json.loads(saved)
+    synced["MiscItems"].append({
+        "ItemType": "/Lotus/Types/Recipes/Weapons/WeaponParts/BratonPrimeStock", "ItemCount": 1,
+    })
+    inventory.write_text(json.dumps(synced))
+    append_log("ProjectionRewardChoice.lua: Got rewards")
+    request = wait_for(capture_request, "capture after inventory sync")
+    send_reward_frame(request)
+    assert hud_path.read_bytes() == before_sync, "sync double counted or ambiguous choice was credited"
+    choice_frame(request, 0)
+    append_log("ProjectionRewardChoice.lua: Reward choice force closed")
+    wait_for(lambda: not hud_path.exists() and not capture_request(), "force close")
+
+    inventory.write_text(saved)
+    toggle_path.write_text("early")
+    request = wait_for(capture_request, "manual capture before buffered log entry")
+    send_reward_frame(request, "stock.rgba")
+    assert stock_border() == silver, "synced counts did not take precedence"
+    choice_frame(request, 3)
+    append_log("ProjectionRewardChoice.lua: Got rewards", "ProjectionRewardChoice.lua: Selection countdown done", "Sys [Info]: EOM missionLocationUnlocked=1")
+    wait_for(lambda: not hud_path.exists() and not capture_request(), "mission end")
 
     # Manual actions supersede a pending automatic request, including close.
     log_path = Path(os.environ["WFFP_LOG_FILE"])
@@ -170,6 +263,8 @@ def game(fixture):
     toggle_path.write_text("5")
     request = wait_for(capture_request, "manual capture during automatic delay")
     send_reward_frame(request)
+    assert stock_border() == silver, "previous mission carried over"
+    assert log_path.read_text().count("Recorded selected reward for this mission") == 2
     toggle_path.write_text("6")
     wait_for(lambda: not hud_path.exists() and not capture_request(), "manual close during automatic delay")
     time.sleep(1.7)
@@ -187,6 +282,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="wffp-service-test-") as tmp:
         fixture = Path(tmp)
         prices = [{"name": "Braton Prime Barrel", "custom_avg": 12},
+                  {"name": "Braton Prime Stock", "custom_avg": 8},
+                  {"name": "Braton Prime Set", "custom_avg": 42},
                   {"name": "Rauta Prime Stock", "custom_avg": 21.8}]
         filtered = {"errors": [], "relics": {k: {} for k in ["Lith", "Meso", "Neo", "Axi"]}, "ignored_items": {}, "eqmt": {"Test": {"type": "Primary", "vaulted": False, "parts": {"Braton Prime Barrel": {"ducats": 15}}}}}
         (fixture / "prices.json").write_text(json.dumps(prices))
@@ -201,12 +298,17 @@ def main():
             x = 480 + player * 240 + (240 - draw.textlength(text, font=font)) / 2
             draw.text((x, 433), text, font=font, fill="white")
         (fixture / "pixels.rgba").write_bytes(image.tobytes())
+        draw.rectangle((1200, 412, 1439, 459), fill="black")
+        text = "Braton Prime Stock"
+        draw.text((1200 + (240 - draw.textlength(text, font=font)) / 2, 433), text, font=font, fill="white")
+        (fixture / "stock.rgba").write_bytes(image.tobytes())
         theme_image = Image.open(root / "lib/tests/fixtures/theme-menu-header.png").convert("RGBA")
         theme_image = theme_image.resize((1920, 1080), Image.Resampling.LANCZOS)
         (fixture / "theme-pixels.rgba").write_bytes(theme_image.tobytes())
         env = os.environ.copy()
         for name in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]:
             env.pop(name, None)
+        env["XDG_CONFIG_HOME"] = str(fixture / "config")
         env["XDG_CACHE_HOME"] = str(fixture / "cache")
         env["XDG_DATA_HOME"] = str(fixture / "data")
         env["WFFP_CLI"] = str(cli)
@@ -250,7 +352,7 @@ def main():
 
         result = subprocess.run([launcher, "--verbose"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
         assert result.returncode == 2 and "Configuration:" in result.stderr, result.stderr
-    print("Headless game service, automatic reward cycles, OCR, logging, shortcuts, argv and cleanup passed.")
+    print("Headless game service, reward cycles, mission inventory, OCR, logging, shortcuts, argv and cleanup passed.")
     return 0
 
 

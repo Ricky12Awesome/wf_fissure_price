@@ -1,6 +1,8 @@
 //! The game backend never creates a surface or requests a desktop screenshot.
 //! A private directory carries immutable, atomically replaced RGBA messages to
 //! the in-process Vulkan layer. OCR, fonts and price lookups stay outside the game.
+mod choice;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -11,18 +13,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use ab_glyph::FontArc;
 use anyhow::{Context, bail, ensure};
 use bin::args::{ArgDetectionMethod, Args};
+use bin::hud::{self, draw_text, load_font, text_width};
+use bin::inventory::{Inventory, MissionInventory, Pickup};
 use bin::overlay::OverlayAnchor;
+use bin::watcher::RewardEvent;
+use choice::Choice;
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use lib::theme::DEFAULT_THEMES;
 use lib::wfinfo::Items;
 use log::{debug, error, info, warn};
-use palette::encoding::{FromLinear, IntoLinear};
-use palette::{FromColor, Srgb};
 
-type OcrResult = (String, u64, anyhow::Result<Option<Vec<u8>>>);
+struct Hud {
+    bytes: Vec<u8>,
+    slots: Vec<Option<Pickup>>,
+}
+
+type OcrResult = (String, u64, anyhow::Result<Option<Hud>>);
 
 const MAX_PIXELS: u64 = 33_177_600; // 8K, with bounded allocations on both sides.
 
@@ -75,7 +84,21 @@ fn capture_kind(dir: &Path, request: u64) -> CaptureKind {
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
-fn decode_frame(bytes: &[u8]) -> anyhow::Result<Frame> {
+struct Region<'a> {
+    x: u32,
+    y: u32,
+    pixels: image::ImageBuffer<Rgba<u8>, &'a [u8]>,
+}
+
+struct Capture<'a> {
+    width: u32,
+    height: u32,
+    request: u64,
+    regions: Vec<Region<'a>>,
+}
+
+// Selection samples use the regions directly without allocating a full frame.
+fn parse_capture(bytes: &[u8]) -> anyhow::Result<Capture<'_>> {
     ensure!(
         bytes.len() >= 20 && (&bytes[..4] == b"WFF1" || &bytes[..4] == b"WFF2"),
         "invalid frame header"
@@ -86,20 +109,25 @@ fn decode_frame(bytes: &[u8]) -> anyhow::Result<Frame> {
         "invalid frame size"
     );
     let request = u64::from(u32_at(bytes, 12)) | (u64::from(u32_at(bytes, 16)) << 32);
-    let image = if &bytes[..4] == b"WFF1" {
+    let mut regions = Vec::new();
+    if &bytes[..4] == b"WFF1" {
         ensure!(
             bytes.len() == 20 + w as usize * h as usize * 4,
             "truncated frame"
         );
-        RgbaImage::from_raw(w, h, bytes[20..].to_vec()).context("invalid RGBA frame")?
+        regions.push(Region {
+            x: 0,
+            y: 0,
+            pixels: image::ImageBuffer::from_raw(w, h, &bytes[20..])
+                .context("invalid RGBA frame")?,
+        });
     } else {
         // WFF2: original dimensions/request, region count, then interleaved
         // x/y/w/h + tightly packed RGBA data. Validate before allocating a frame.
         ensure!(bytes.len() >= 24, "truncated region header");
         let count = u32_at(bytes, 20);
-        ensure!((1..=3).contains(&count), "invalid capture region count");
+        ensure!((1..=4).contains(&count), "invalid capture region count");
         let mut offset = 24;
-        let mut regions = Vec::new();
         let mut pixels = 0u64;
         for _ in 0..count {
             ensure!(bytes.len() - offset >= 16, "truncated capture region");
@@ -118,28 +146,37 @@ fn decode_frame(bytes: &[u8]) -> anyhow::Result<Frame> {
             offset += 16;
             let length = rw as usize * rh as usize * 4;
             ensure!(length <= bytes.len() - offset, "truncated region pixels");
-            regions.push((x, y, rw, rh, offset));
+            regions.push(Region {
+                x,
+                y,
+                pixels: image::ImageBuffer::from_raw(rw, rh, &bytes[offset..offset + length])
+                    .context("invalid RGBA region")?,
+            });
             offset += length;
         }
         ensure!(offset == bytes.len(), "trailing capture data");
-        // Sparse reconstruction lets the existing OCR geometry use physical
-        // coordinates without changing text pixels or allocating region copies.
-        let mut image = RgbaImage::new(w, h);
-        for (x, y, rw, rh, offset) in regions {
-            let row_bytes = rw as usize * 4;
-            for row in 0..rh as usize {
-                let dst = ((y as usize + row) * w as usize + x as usize) * 4;
-                let src = offset + row * row_bytes;
-                image.as_mut()[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
-            }
-        }
-        image
-    };
-    Ok(Frame {
-        image: image.into(),
+    }
+    Ok(Capture {
+        width: w,
+        height: h,
         request,
+        regions,
     })
 }
+
+fn decode_frame(bytes: &[u8]) -> anyhow::Result<Frame> {
+    let capture = parse_capture(bytes)?;
+    // Reconstruct the original coordinates for the OCR crop geometry.
+    let mut image = RgbaImage::new(capture.width, capture.height);
+    for region in capture.regions {
+        image::imageops::replace(&mut image, &region.pixels, region.x.into(), region.y.into());
+    }
+    Ok(Frame {
+        image: image.into(),
+        request: capture.request,
+    })
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("no parent directory")?)?;
     temp.write_all(bytes)?;
@@ -252,87 +289,6 @@ fn prepend_path(dir: &Path, name: &str) -> anyhow::Result<OsString> {
     }
     std::env::join_paths(paths).context("invalid Vulkan search path")
 }
-fn load_font(args: &Args) -> anyhow::Result<FontArc> {
-    let candidates = if let Some(path) = &args.game_font {
-        vec![path.clone()]
-    } else {
-        vec![
-            "/usr/share/fonts/TTF/DejaVuSans.ttf".into(),
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
-            "/usr/share/fonts/dejavu/DejaVuSans.ttf".into(),
-            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf".into(),
-        ]
-    };
-    for path in candidates {
-        if let Ok(bytes) = fs::read(&path) {
-            return FontArc::try_from_vec(bytes).context("invalid HUD font");
-        }
-    }
-    bail!("no HUD font found; set --game-font to a TrueType/OpenType font")
-}
-fn draw_text(
-    image: &mut RgbaImage,
-    font: &FontArc,
-    text: &str,
-    x: f32,
-    y: f32,
-    size: f32,
-    color: [u8; 3],
-) {
-    let scaled = font.as_scaled(PxScale::from(size));
-    let mut pen = x;
-    let mut previous = None;
-    for ch in text.chars() {
-        let id = scaled.glyph_id(ch);
-        if let Some(prev) = previous {
-            pen += scaled.kern(prev, id);
-        }
-        let mut glyph = id.with_scale_and_position(size, point(pen, y + scaled.ascent()));
-        glyph.position.x = glyph.position.x.round();
-        if let Some(outline) = font.outline_glyph(glyph) {
-            let bounds = outline.px_bounds();
-            outline.draw(|gx, gy, coverage| {
-                let px = gx as i32 + bounds.min.x as i32;
-                let py = gy as i32 + bounds.min.y as i32;
-                if px >= 0 && py >= 0 && (px as u32) < image.width() && (py as u32) < image.height()
-                {
-                    let dst = image.get_pixel_mut(px as u32, py as u32);
-                    // Straight alpha, composited over the HUD panel in linear light.
-                    let a = coverage;
-                    let old_alpha = dst[3] as f32 / 255.0;
-                    let alpha = a + old_alpha * (1.0 - a);
-                    for k in 0..3 {
-                        let foreground =
-                            palette::encoding::Srgb::into_linear(color[k] as f32 / 255.0);
-                        let background =
-                            palette::encoding::Srgb::into_linear(dst[k] as f32 / 255.0);
-                        let c = (foreground * a + background * old_alpha * (1.0 - a))
-                            / alpha.max(0.001);
-                        dst[k] = (<palette::encoding::Srgb as FromLinear<f32, f32>>::from_linear(c)
-                            .clamp(0.0, 1.0)
-                            * 255.0)
-                            .round() as u8;
-                    }
-                    dst[3] = (alpha * 255.0).round() as u8;
-                }
-            });
-        }
-        pen += scaled.h_advance(id);
-        previous = Some(id);
-    }
-}
-fn text_width(font: &FontArc, text: &str, size: f32) -> f32 {
-    let font = font.as_scaled(size);
-    let mut previous = None;
-    text.chars()
-        .map(|ch| {
-            let id = font.glyph_id(ch);
-            let width = font.h_advance(id) + previous.map_or(0.0, |prev| font.kern(prev, id));
-            previous = Some(id);
-            width
-        })
-        .sum()
-}
 fn position(
     anchor: OverlayAnchor,
     frame: (u32, u32),
@@ -367,7 +323,8 @@ fn render_hud(
     args: &Args,
     items: &Items,
     font: &FontArc,
-) -> anyhow::Result<Option<Vec<u8>>> {
+    inventory: Option<&Inventory>,
+) -> anyhow::Result<Option<Hud>> {
     let (fw, fh) = (frame.image.width(), frame.image.height());
     let ui_scale = lib::util::get_scale(&frame.image)? * args.game_ui_scale;
     ensure!(
@@ -390,83 +347,19 @@ fn render_hud(
         return Ok(None);
     }
     let theme = theme.unwrap_or(detected_theme);
-    let primary: Srgb = Srgb::from_color(theme.primary);
-    let secondary: Srgb = Srgb::from_color(theme.secondary);
-    let primary = primary.into_format::<u8>().into_components();
-    let secondary = secondary.into_format::<u8>().into_components();
-    let primary = [primary.0, primary.1, primary.2];
-    let secondary = [secondary.0, secondary.1, secondary.2];
-    let scale = args.overlay.scale.unwrap_or(ui_scale);
-    ensure!(
-        scale.is_finite() && scale > 0.0 && scale <= 12.0,
-        "invalid HUD scale"
-    );
-    let width = ((240.0 * rewards.len() as f32 * scale).round() as u32).clamp(1, fw);
-    let height = ((120.0 * scale).round() as u32).clamp(1, fh);
-    ensure!(
-        u64::from(width) * u64::from(height) <= 4_194_304,
-        "HUD exceeds 4 megapixels; reduce --overlay-scale"
-    );
-    let mut panel = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 160]));
-    let column = width as f32 / rewards.len() as f32;
-    let best = rewards
-        .iter()
-        .flatten()
-        .filter_map(|i| i.platinum)
-        .fold(0.0, f32::max);
-    for (index, item) in rewards.iter().enumerate() {
-        let Some(item) = item else {
-            let label = "Unrecognized";
-            let size = 17.0 * scale;
-            let x = index as f32 * column + (column - text_width(font, label, size)) / 2.0;
-            draw_text(&mut panel, font, label, x, 6.0 * scale, size, primary);
-            continue;
-        };
+    for item in rewards.iter().flatten() {
         info!("Detected reward: {}", item.name);
-        let lines = [
-            item.name.clone(),
-            format!(
-                "Platinum: {}",
-                item.platinum.map_or("?".into(), |p| format!("{p:.0}"))
-            ),
-            format!(
-                "Ducats: {}",
-                item.ducats.map_or("?".into(), |v| v.to_string())
-            ),
-            format!(
-                "Ducats/Platinum: {}",
-                match (item.ducats, item.platinum) {
-                    (Some(d), Some(p)) if p > 0.0 => format!("{:.2}", d as f32 / p),
-                    _ => "?".into(),
-                }
-            ),
-            format!("Vaulted: {}", item.vaulted_label()),
-        ];
-        let mut size = 17.0 * scale;
-        for line in &lines {
-            size = size.min(
-                size * (column - 12.0 * scale).max(1.0) / text_width(font, line, size).max(1.0),
-            );
-        }
-        for (row, line) in lines.iter().enumerate() {
-            let color = if row == 0 && item.platinum == Some(best) {
-                secondary
-            } else {
-                primary
-            };
-            let x = index as f32 * column + (column - text_width(font, line, size)) / 2.0;
-            draw_text(
-                &mut panel,
-                font,
-                line,
-                x,
-                (6.0 + row as f32 * 21.0) * scale,
-                size,
-                color,
-            );
-        }
     }
-    Ok(Some(encode_hud(panel, (fw, fh), args, scale)))
+    let scale = args.overlay.scale.unwrap_or(ui_scale);
+    let panel = hud::render_with_inventory(&rewards, theme, font, scale, (fw, fh), inventory)?;
+    let slots = rewards
+        .iter()
+        .map(|item| inventory?.pickup(item.as_ref()?))
+        .collect();
+    Ok(Some(Hud {
+        bytes: encode_hud(panel, (fw, fh), args, scale),
+        slots,
+    }))
 }
 
 fn encode_hud(panel: RgbaImage, frame: (u32, u32), args: &Args, scale: f32) -> Vec<u8> {
@@ -629,7 +522,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         "game mode reads the game's frames; --image/--output belong to offline image mode"
     );
     let layer = find_layer(&args)?;
-    let font = Arc::new(load_font(&args)?);
+    let font = Arc::new(load_font(args.game_font.as_deref())?);
     let items = Arc::new(
         bin::cache::get_items(args.misc.prices.clone(), args.misc.filtered_items.clone()).await?,
     );
@@ -655,16 +548,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let (auto_tx, mut auto_rx) = tokio::sync::mpsc::unbounded_channel();
     let log = bin::watcher::get_default_ee_log_path();
     std::thread::spawn(move || {
-        let ready_tx = auto_tx.clone();
-        if let Err(e) = bin::watcher::log_watcher(
-            log,
-            move || {
-                let _ = ready_tx.send(bin::watcher::RewardEvent::Ready);
-            },
-            move || {
-                let _ = auto_tx.send(bin::watcher::RewardEvent::Closed);
-            },
-        ) {
+        if let Err(e) = bin::watcher::watch_events(log, move |event| {
+            let _ = auto_tx.send(event);
+        }) {
             warn!("EE.log watcher: {e:#}");
         }
     });
@@ -711,6 +597,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let mut attached = false;
     let mut warned = false;
     let mut automatic = AutomaticCapture::default();
+    let mut mission = MissionInventory::default();
+    let mut selecting = false;
+    let mut choice: Option<Choice> = None;
     if args.now {
         request_capture(&session, &sequence)?;
     }
@@ -725,7 +614,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             }
             Some(event) = auto_rx.recv() => {
                 match event {
-                    bin::watcher::RewardEvent::Ready => {
+                    RewardEvent::Ready => {
+                        selecting = true;
                         let pending = fs::read_to_string(session.join("capture"))
                             .ok().and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n != 0);
                         if !pending {
@@ -735,7 +625,21 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                             debug!("Automatic reward capture skipped: capture/HUD already active");
                         }
                     }
-                    bin::watcher::RewardEvent::Closed => {
+                    RewardEvent::Selected | RewardEvent::Closed | RewardEvent::MissionReset => {
+                        if event == RewardEvent::MissionReset {
+                            mission = MissionInventory::default();
+                            choice = None;
+                            if !selecting { continue; }
+                        }
+                        selecting = false;
+                        if let Some(tracked) = choice.take()
+                            && event == RewardEvent::Selected
+                            && tracked.request == sequence.load(Ordering::SeqCst)
+                            && let Some(pickup) = tracked.finish(args.game_ui_scale)
+                        {
+                            mission.record(pickup);
+                            debug!("Recorded selected reward for this mission");
+                        }
                         automatic.pending = None;
                         sequence.fetch_add(1, Ordering::SeqCst);
                         clear_huds(&session);
@@ -756,7 +660,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 match result {
                     Ok((pid,request,result)) if sequence.load(Ordering::SeqCst) == request => {
                         match result {
-                            Ok(Some(bytes)) => atomic_write(&session.join(format!("hud-{pid}")),&bytes)?,
+                            Ok(Some(hud)) => {
+                                // A manual capture can precede the buffered Ready line.
+                                // Only a subsequent Ready/Selected cycle can credit it.
+                                if hud.slots.iter().any(Option::is_some) {
+                                    match Choice::start(&session, &pid, request, hud.slots) {
+                                        Ok(tracked) => choice = Some(tracked),
+                                        Err(e) => warn!("Cannot track relic choice: {e:#}"),
+                                    }
+                                }
+                                atomic_write(&session.join(format!("hud-{pid}")),&hud.bytes)?;
+                            }
                             empty_or_error => {
                                 if let Err(e)=empty_or_error { warn!("Game OCR: {e:#}"); }
                                 debug!("No reward HUD produced for request={request}");
@@ -769,6 +683,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 }
             }
             _ = interval.tick() => {
+                if let Some(tracked) = &mut choice {
+                    if tracked.request == sequence.load(Ordering::SeqCst) {
+                        tracked.sample(args.game_ui_scale);
+                    } else {
+                        choice = None;
+                    }
+                }
                 if !attached && !warned && start.elapsed() > Duration::from_secs(20) {
                     warn!("No supported Vulkan swapchain attached yet; the game's launcher may still be open. If the game is running, check the Vulkan layer log for swapchain rejection details or installation problems."); warned=true;
                 }
@@ -792,7 +713,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                         if frames.get(&path) == Some(&modified) || !jobs.is_empty() { continue; }
                         frames.insert(path.clone(),modified);
                         let metadata=entry.metadata()?;
-                        if metadata.len() > 24+3*16+MAX_PIXELS*4 { warn!("oversized layer frame ignored"); continue; }
+                        if metadata.len() > 24+4*16+MAX_PIXELS*4 { warn!("oversized layer frame ignored"); continue; }
                         let read_start = Instant::now();
                         let frame=match fs::read(&path).context("read game frame").and_then(|bytes|decode_frame(&bytes)) {
                             Ok(frame)=>frame,
@@ -802,12 +723,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                         if frame.request != sequence.load(Ordering::SeqCst) { continue; }
                         let (args,items,font,pid)=(args.clone(),items.clone(),font.clone(),pid.to_owned());
                         let kind = capture_kind(&session, frame.request);
+                        let inventory = if kind == CaptureKind::Rewards { mission.load() } else { None };
                         jobs.spawn_blocking(move || {
                             let start = Instant::now();
                             let request = frame.request;
                             let bytes=match kind {
-                                CaptureKind::Rewards => render_hud(frame,&args,&items,&font),
-                                CaptureKind::ThemeTest => render_test_hud(&frame,&args,&font),
+                                CaptureKind::Rewards => render_hud(frame,&args,&items,&font,inventory.as_ref()),
+                                CaptureKind::ThemeTest => render_test_hud(&frame,&args,&font)
+                                    .map(|result| result.map(|bytes| Hud { bytes, slots: vec![] })),
                             };
                             debug!("OCR/HUD timing: request={request}, {:.2} ms", start.elapsed().as_secs_f64()*1000.0);
                             (pid,request,bytes)
@@ -905,7 +828,7 @@ mod tests {
         .unwrap()
         .to_rgba8();
         let args = <Args as clap::Parser>::parse_from(["wffp-cli"]);
-        let font = load_font(&args).unwrap();
+        let font = load_font(args.game_font.as_deref()).unwrap();
         let scale = image.height() as f32 / 1080.0;
         for player in 0..4 {
             let text = "Braton Prime Barrel";
@@ -964,7 +887,7 @@ mod tests {
             "--overlay-theme",
             "grineer",
         ]);
-        let font = load_font(&args).unwrap();
+        let font = load_font(args.game_font.as_deref()).unwrap();
         let scale = lib::util::get_scale(&image).unwrap();
         let frame = decode_frame(&region_message(&image, 1, false, scale)).unwrap();
         let hud = render_test_hud(&frame, &args, &font).unwrap().unwrap();
@@ -987,7 +910,7 @@ mod tests {
         ))
         .unwrap();
         let args = <Args as clap::Parser>::parse_from(["wffp-cli", "--overlay-method", "game"]);
-        let font = load_font(&args).unwrap();
+        let font = load_font(args.game_font.as_deref()).unwrap();
         let scale = lib::util::get_scale(&image).unwrap();
         let frame = decode_frame(&region_message(&image, 1, false, scale)).unwrap();
         let hud = render_test_hud(&frame, &args, &font).unwrap().unwrap();
@@ -1028,7 +951,7 @@ mod tests {
         ]);
         // parse_from bypasses Args::parse's margin normalization.
         args.overlay.margin = bin::overlay::OverlayMargin::new_top(620);
-        let font = load_font(&args).unwrap();
+        let font = load_font(args.game_font.as_deref()).unwrap();
         for (width, height, ui) in [
             (1920, 1080, 1.0),
             (2560, 1440, 0.8),
@@ -1062,9 +985,10 @@ mod tests {
                 );
             }
             let frame = decode_frame(&region_message(&screenshot.into(), 1, true, scale)).unwrap();
-            let hud = render_hud(frame, &args, &items, &font)
+            let hud = render_hud(frame, &args, &items, &font, None)
                 .unwrap()
-                .expect("OCR should recognize the synthetic rewards");
+                .expect("OCR should recognize the synthetic rewards")
+                .bytes;
             assert_eq!(&hud[..4], b"WFH1");
             assert_eq!(u32_at(&hud, 20), width);
             assert_eq!(u32_at(&hud, 24), height);

@@ -142,6 +142,7 @@ struct Swapchain {
     std::vector<VkImage> images;
     std::vector<VkSemaphore> ready;
     uint64_t last_capture = 0;
+    std::chrono::steady_clock::time_point next_choice{}, choice_deadline{};
     bool enabled = false;
     bool wayland = false;
 };
@@ -282,7 +283,8 @@ Hud read_hud(VkExtent2D extent) {
 struct CaptureRegion {
     uint32_t x, y, w, h;
 };
-std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request) {
+std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request,
+                                           unsigned choice_slots = 0) {
     // Match the physical UI geometry in lib/src/util.rs and lib/src/ocr.rs.
     float ui = 1.f;
     if (const char *value = getenv("WFFP_GAME_UI_SCALE")) {
@@ -300,6 +302,14 @@ std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request)
         if (right > left && bottom > top)
             regions.push_back({left, top, right - left, bottom - top});
     };
+    if (choice_slots == 3 || choice_slots == 4) {
+        // Only the small upper-right selection markers, centered like the OCR slots.
+        for (unsigned i = 0; i < choice_slots; ++i) {
+            float right = s.extent.width / 2.f + (i + 1.f - choice_slots / 2.f) * 240.f * scale;
+            add(right - 36.f * scale, 220.f * scale, 36.f * scale, 36.f * scale);
+        }
+        return regions;
+    }
     bool theme_test = read_counter(file("test-capture")) == request;
     // The theme test samples the title's actual letter strokes. Rewards still
     // need the separate primary reference when the menu title is absent.
@@ -312,7 +322,7 @@ std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request)
     return regions;
 }
 void write_frame(Swapchain &s, const uint8_t *data, const std::vector<CaptureRegion> &regions,
-                 uint64_t request, float white) {
+                 uint64_t request, float white, bool choice = false) {
     std::vector<uint8_t> out;
     size_t pixels = 0;
     for (const auto &r : regions)
@@ -335,7 +345,7 @@ void write_frame(Swapchain &s, const uint8_t *data, const std::vector<CaptureReg
         to_sdr(data + offset, out.data() + start, count, s.format, s.space, white);
         offset += count * pixel_size(s.format);
     }
-    atomic_write(pidfile("frame"), out.data(), out.size());
+    atomic_write(pidfile(choice ? "choice" : "frame"), out.data(), out.size());
 }
 // XQueryKeymap observes keys without grabs or windows, including Proton's Xwayland window.
 // Native Wayland uses the CLI's portal shortcut instead.
@@ -622,7 +632,7 @@ void gpu_composite(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, u
 void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_t wait_count,
              const VkSemaphore *waits, VkSemaphore signal, const Hud &hud, bool capture,
              uint64_t request, VkImageLayout layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-             bool *consumed = nullptr) {
+             bool *consumed = nullptr, unsigned choice_slots = 0) {
     bool visible = !hud.pixels.empty();
     float white = 203.f;
     if (const char *e = getenv("WFFP_HDR_WHITE")) {
@@ -633,7 +643,7 @@ void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_
     bool compute = q.device->families[q.family].queueFlags & VK_QUEUE_COMPUTE_BIT;
     if (capture) {
         auto start = std::chrono::steady_clock::now();
-        auto regions = capture_regions(s, request);
+        auto regions = capture_regions(s, request, choice_slots);
         std::vector<VkBufferImageCopy> copies;
         size_t bytes = 0;
         for (const auto &r : regions) {
@@ -656,7 +666,7 @@ void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_
         t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
         t.submit(queue, wait_count, waits, visible ? VK_NULL_HANDLE : signal);
         auto readback = std::chrono::steady_clock::now();
-        write_frame(s, t.mapped, regions, request, white);
+        write_frame(s, t.mapped, regions, request, white, choice_slots != 0);
         if (getenv("WFFP_TIMINGS")) {
             auto ms = [](auto duration) {
                 return std::chrono::duration<double, std::milli>(duration).count();
@@ -1051,6 +1061,19 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
             continue;
         auto hud = wffp::read_hud(s.extent);
         bool capture = capture_ready && request && request != s.last_capture;
+        // A live relic screen may change selection until countdown completion.
+        // Reuse readback without hiding the cursor or triggering OCR again.
+        unsigned choice_slots = 0;
+        auto now = std::chrono::steady_clock::now();
+        if (request && request == s.last_capture && !hud.pixels.empty() &&
+            now >= s.next_choice && now < s.choice_deadline) {
+            s.next_choice = now + std::chrono::milliseconds(150);
+            uint64_t tracked = 0;
+            unsigned slots = 0;
+            if (std::ifstream(wffp::pidfile("track")) >> tracked >> slots &&
+                tracked == request && (slots == 3 || slots == 4))
+                choice_slots = slots;
+        }
         if (hud.pixels.empty() && !capture)
             continue;
         // Once any submit consumes the game's waits, subsequent swapchains run on this same queue.
@@ -1060,12 +1083,16 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
         bool consumed = false;
         try {
             wffp::process(s, s.images[info->pImageIndices[i]], q, queue, wait_count, waits, signal,
-                          hud, capture, request, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, &consumed);
+                          hud, capture || choice_slots, request, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                          &consumed, choice_slots);
             wait_count = 0;
             waits = nullptr;
             signals.push_back(signal);
-            if (capture)
+            if (capture) {
                 s.last_capture = request;
+                s.next_choice = now;
+                s.choice_deadline = now + std::chrono::seconds(20);
+            }
         } catch (const wffp::VulkanError &e) {
             wffp::log(e.what());
             if (e.result == VK_ERROR_DEVICE_LOST)

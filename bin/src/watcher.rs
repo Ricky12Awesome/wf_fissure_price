@@ -21,7 +21,9 @@ pub const AUTO_CAPTURE_DELAY: Duration = Duration::from_millis(1500);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewardEvent {
     Ready,
+    Selected,
     Closed,
+    MissionReset,
 }
 
 #[derive(Default)]
@@ -31,25 +33,36 @@ struct RewardLog {
 
 impl RewardLog {
     fn event(&mut self, line: &str) -> Option<RewardEvent> {
+        if line.contains("Game [Info]: OnStateStarted, mission type=")
+            || line.contains("Sys [Info]: EOM missionLocationUnlocked=")
+            || line.contains("TopMenu.lua: Abort:")
+        {
+            self.state = None;
+            return Some(RewardEvent::MissionReset);
+        }
         // The generic countdown also closes at the *start* of reward selection.
         // UI creation and Pause countdown done precede reward data by seconds.
         let message = line.split_once("ProjectionRewardChoice.lua: ")?.1;
-        let event = if message.trim() == "Got rewards" {
-            RewardEvent::Ready
-        } else if matches!(
-            message.trim(),
+        let event = match message.trim() {
+            "Got rewards" if self.state != Some(RewardEvent::Ready) => RewardEvent::Ready,
+            "Selection countdown done" if self.state == Some(RewardEvent::Ready) => {
+                RewardEvent::Selected
+            }
             "Selection countdown done"
-                | "Reward choice force closed"
-                | "Relic reward screen shut down"
-        ) {
+            | "Reward choice force closed"
+            | "Relic reward screen shut down"
+                if self.state != Some(RewardEvent::Closed) =>
+            {
+                RewardEvent::Closed
+            }
+            _ => return None,
+        };
+        // The shutdown marker normally follows countdown completion immediately.
+        self.state = Some(if event == RewardEvent::Selected {
             RewardEvent::Closed
         } else {
-            return None;
-        };
-        if self.state == Some(event) {
-            return None;
-        }
-        self.state = Some(event);
+            event
+        });
         Some(event)
     }
 }
@@ -59,6 +72,14 @@ pub fn log_watcher(
     activate: impl Fn(),
     deactivate: impl Fn(),
 ) -> anyhow::Result<()> {
+    watch_events(file, |event| match event {
+        RewardEvent::Ready => activate(),
+        RewardEvent::Selected | RewardEvent::Closed => deactivate(),
+        RewardEvent::MissionReset => {}
+    })
+}
+
+pub fn watch_events(file: impl AsRef<Path>, emit: impl Fn(RewardEvent)) -> anyhow::Result<()> {
     let path = std::env::current_dir()?.join(file.as_ref());
     debug!("Watching reward events in {}", path.display());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -109,18 +130,16 @@ pub fn log_watcher(
         poll_at = Instant::now() + interval;
         if revision != tail.revision {
             if rewards.state == Some(RewardEvent::Ready) {
-                deactivate();
+                emit(RewardEvent::Closed);
             }
+            emit(RewardEvent::MissionReset);
             rewards = RewardLog::default();
         }
         // Preserve log order, even when several transitions arrive in one write.
         for line in lines {
             if let Some(event) = rewards.event(&line) {
                 debug!("EE.log reward event: {event:?} (offset {})", tail.pos);
-                match event {
-                    RewardEvent::Ready => activate(),
-                    RewardEvent::Closed => deactivate(),
-                }
+                emit(event);
             }
         }
     }
@@ -255,7 +274,7 @@ mod tests {
                     "120.350 Script [Info]: ProjectionRewardChoice.lua: Relic reward screen shut down",
                 ]
             ),
-            [RewardEvent::Closed]
+            [RewardEvent::Selected]
         );
     }
 
@@ -272,7 +291,11 @@ mod tests {
                     "ProjectionRewardChoice.lua: Got rewards",
                 ]
             ),
-            [RewardEvent::Ready, RewardEvent::Closed, RewardEvent::Ready]
+            [
+                RewardEvent::Ready,
+                RewardEvent::Selected,
+                RewardEvent::Ready
+            ]
         );
         assert!(reward_events(&mut log, &["ProjectionRewardChoice.lua: Got rewards"]).is_empty());
         assert_eq!(
@@ -283,6 +306,38 @@ mod tests {
             [RewardEvent::Closed]
         );
         assert!(reward_events(&mut log, &["OtherScript.lua: Got rewards"]).is_empty());
+    }
+
+    #[test]
+    fn only_countdown_completion_on_an_open_selection_confirms_a_pick() {
+        for boundary in [
+            "123.000 Game [Info]: OnStateStarted, mission type=MT_SURVIVAL",
+            "123.000 Sys [Info]: EOM missionLocationUnlocked=1",
+            "Script [Info]: TopMenu.lua: Abort: mission failed",
+        ] {
+            let mut log = RewardLog::default();
+            assert_eq!(
+                reward_events(
+                    &mut log,
+                    &[
+                        "VoidProjections: local player gets reward /Lotus/StoreItems/Example",
+                        "ProjectionRewardChoice.lua: Got rewards",
+                        boundary,
+                        "ProjectionRewardChoice.lua: Selection countdown done",
+                        "ProjectionRewardChoice.lua: Got rewards",
+                        "ProjectionRewardChoice.lua: Reward choice force closed",
+                        "ProjectionRewardChoice.lua: Selection countdown done",
+                    ]
+                ),
+                [
+                    RewardEvent::Ready,
+                    RewardEvent::MissionReset,
+                    RewardEvent::Closed,
+                    RewardEvent::Ready,
+                    RewardEvent::Closed
+                ]
+            );
+        }
     }
 
     fn temp_file() -> PathBuf {

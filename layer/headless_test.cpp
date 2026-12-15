@@ -147,6 +147,16 @@ int main() try {
                                 uint32_t(220.f * scale + 240.f * scale - 48.f * scale),
                                 uint32_t(960.f * scale), uint32_t(48.f * scale)),
                        "missing reward text pixels");
+                for (unsigned slots : {3u, 4u}) {
+                    auto corners = wffp::capture_regions(s, request, slots);
+                    expect(corners.size() == slots, "missing selection marker");
+                    for (unsigned i = 0; i < slots; ++i) {
+                        float right = extent.width / 2.f + (i + 1.f - slots / 2.f) * 240.f * scale;
+                        expect(contains(corners[i], uint32_t(right - 32.f * scale),
+                                        uint32_t(222.f * scale), uint32_t(30.f * scale),
+                                        uint32_t(30.f * scale)), "misaligned selection marker");
+                    }
+                }
             }
             VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ii.imageType = VK_IMAGE_TYPE_2D;
@@ -284,6 +294,16 @@ int main() try {
                 consume.pWaitDstStageMask = &stage;
                 check(vkQueueSubmit(queue, 1, &consume, VK_NULL_HANDLE));
                 check(vkQueueWaitIdle(queue));
+                // Selection readback has a separate destination and keeps the HUD composed.
+                wffp::process(s, image, q, queue, 0, nullptr, done, hud, true, request,
+                              VK_IMAGE_LAYOUT_GENERAL, nullptr, 4);
+                check(vkQueueSubmit(queue, 1, &consume, VK_NULL_HANDLE));
+                check(vkQueueWaitIdle(queue));
+                std::ifstream choice(wffp::pidfile("choice"), std::ios::binary);
+                std::vector<uint8_t> markers((std::istreambuf_iterator<char>(choice)), {});
+                expect(markers.size() >= 24 && markers.size() < bytes.size() &&
+                           wffp::le32(markers.data() + 20) == 4,
+                       "selection capture should contain only the four corners");
                 // Exercise the CPU fallback without creating a display or surface.
                 auto flags = d->families[family].queueFlags;
                 d->families[family].queueFlags &= ~VK_QUEUE_COMPUTE_BIT;

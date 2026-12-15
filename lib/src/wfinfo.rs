@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use palette::num::MinMax;
@@ -122,6 +123,49 @@ pub fn load_from_reader<T: DeserializeOwned>(json: impl Read) -> crate::Result<T
     serde_json::from_reader::<_, T>(json).map_err(Into::into)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetPart {
+    pub name: String,
+    /// WFHelper ItemType for the reward and, where applicable, its built result.
+    pub item: Option<String>,
+    pub built: Option<String>,
+    pub required: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RewardSet {
+    pub product: Option<String>,
+    pub section: Option<String>,
+    pub parts: Vec<SetPart>,
+    #[serde(skip)]
+    pub platinum: Option<f32>,
+}
+
+impl RewardSet {
+    fn unmapped<'a>(names: impl Iterator<Item = &'a String>) -> Self {
+        let mut parts: Vec<_> = names
+            .map(|name| SetPart {
+                name: name.clone(),
+                item: None,
+                built: None,
+                required: 1,
+            })
+            .collect();
+        parts.sort_by(|a, b| {
+            b.name
+                .ends_with(" Blueprint")
+                .cmp(&a.name.ends_with(" Blueprint"))
+                .then(a.name.cmp(&b.name))
+        });
+        Self {
+            product: None,
+            section: None,
+            parts,
+            platinum: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Item {
     tokens: Vec<String>,
@@ -130,6 +174,8 @@ pub struct Item {
     pub ducats: Option<usize>,
     pub ignored: bool,
     pub vaulted: Option<bool>,
+    pub set: Option<Arc<RewardSet>>,
+    pub quantity: usize,
 }
 
 impl Item {
@@ -147,7 +193,13 @@ impl Item {
             ducats,
             ignored,
             vaulted: vaulted.into(),
+            set: None,
+            quantity: 1,
         }
+    }
+
+    pub fn is_part(&self, part: &SetPart) -> bool {
+        part_key(&self.name) == part_key(&part.name)
     }
 
     pub fn vaulted_label(&self) -> &'static str {
@@ -189,8 +241,14 @@ impl Items {
             ..
         } = filtered_items;
 
+        // WFInfo supplies live values and OCR candidates. The bundled recipes
+        // only enrich known rewards, never add stale candidates to the OCR pool.
+        let mut sets: HashMap<String, RewardSet> =
+            serde_json::from_str(include_str!("../../assets/sets.json")).expect("valid recipes");
         let mut parts = HashMap::new();
-        for equipment in eqmt.into_values() {
+        for (family, equipment) in eqmt {
+            sets.entry(family)
+                .or_insert_with(|| RewardSet::unmapped(equipment.parts.keys()));
             for (name, part) in equipment.parts {
                 let key = part_key(&name).to_owned();
                 let item = Item::new(name, None, Some(part.ducats), false, equipment.vaulted);
@@ -204,8 +262,10 @@ impl Items {
 
         // Prices can include new Prime parts before filtered_items lists them.
         // Join by part, never by prefix or by the price of the complete set.
+        let mut set_prices = HashMap::new();
         for price in price_items {
-            if price.name.ends_with(" Set") {
+            if let Some(family) = price.name.strip_suffix(" Set") {
+                set_prices.insert(family.to_owned(), price.custom_avg);
                 continue;
             }
             let name = price.name.replace("Reciever", "Receiver");
@@ -223,6 +283,26 @@ impl Items {
             }
         }
 
+        // Keep new, price-only Prime releases grouped until recipe data catches up.
+        for (family, price) in set_prices {
+            let set = sets.entry(family.clone()).or_insert_with(|| {
+                RewardSet::unmapped(parts.values().filter_map(|p| {
+                    let (base, _) = p.name.split_once(" Prime ")?;
+                    (family.strip_suffix(" Prime") == Some(base)).then_some(&p.name)
+                }))
+            });
+            set.platinum = Some(price);
+        }
+        for set in sets.into_values() {
+            let set = Arc::new(set);
+            for member in &set.parts {
+                if let Some(item) = parts.get_mut(part_key(&member.name))
+                    && (item.set.is_none() || set.product.is_some())
+                {
+                    item.set = Some(set.clone());
+                }
+            }
+        }
         let items: Vec<_> = parts.into_values().collect();
         let min_len = items.iter().map(|item| item.name.len()).min().unwrap_or(0);
         let max_len = items.iter().map(|item| item.name.len()).max().unwrap_or(0);
@@ -243,17 +323,20 @@ impl Items {
     }
 
     pub fn find_item(&self, item_name: &str) -> Option<Item> {
-        fn strip_quantity_prefix(name: &str) -> &str {
+        fn strip_quantity_prefix(name: &str) -> (usize, &str) {
             let name = name.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
             let count_len = name.bytes().take_while(u8::is_ascii_digit).count();
             let (count, rest) = name.split_at(count_len);
             if !count.bytes().any(|digit| digit != b'0') {
-                return name;
+                return (1, name);
             }
             let rest = rest.trim_start();
             match rest.chars().next() {
-                Some(marker @ ('x' | 'X' | '×')) => rest[marker.len_utf8()..].trim_start(),
-                _ => name,
+                Some(marker @ ('x' | 'X' | '×')) => (
+                    count.parse().unwrap_or(1),
+                    rest[marker.len_utf8()..].trim_start(),
+                ),
+                _ => (1, name),
             }
         }
 
@@ -264,7 +347,8 @@ impl Items {
                 .collect()
         }
 
-        let item_name = normalize(strip_quantity_prefix(item_name));
+        let (quantity, item_name) = strip_quantity_prefix(item_name);
+        let item_name = normalize(item_name);
         if item_name.is_empty() {
             return None;
         }
@@ -315,7 +399,12 @@ impl Items {
             }
         }
 
-        if ambiguous { None } else { best_match.cloned() }
+        if ambiguous {
+            return None;
+        }
+        let mut item = best_match.cloned()?;
+        item.quantity = quantity;
+        Some(item)
     }
 }
 
@@ -419,6 +508,49 @@ mod tests {
     }
 
     #[test]
+    fn keeps_set_values_separate_from_parts_and_resolves_blueprint_aliases() {
+        let filtered = serde_json::from_value(serde_json::json!({
+            "errors": [],
+            "relics": {"Lith": {}, "Neo": {}, "Meso": {}, "Axi": {}},
+            "eqmt": {"Hydroid Prime": {"type":"Warframes", "vaulted":true,
+                "parts":{"Hydroid Prime Chassis":{"ducats":15}}}},
+            "ignored_items": {"Forma Blueprint": {}}
+        }))
+        .unwrap();
+        let prices = [
+            ("Hydroid Prime Set", 59.7),
+            ("Hydroid Prime Chassis Blueprint", 7.8),
+            ("Rauta Prime Set", 106.0),
+            ("Rauta Prime Stock", 21.8),
+            ("Future Prime Set", 85.0),
+            ("Future Prime Blade", 5.0),
+            ("Future Prime Handle", 7.0),
+        ]
+        .map(|(name, custom_avg)| PriceItem {
+            name: name.into(),
+            custom_avg,
+        });
+        let items = Items::new(prices.into(), filtered);
+        let chassis = items.find_item("Hydroid Prime Chassis Blueprint").unwrap();
+        assert_eq!(chassis.platinum, Some(7.8));
+        let hydroid = chassis.set.as_ref().unwrap();
+        assert_eq!(hydroid.platinum, Some(59.7));
+        assert_eq!(hydroid.parts.len(), 4);
+        assert!(chassis.is_part(&hydroid.parts[1]));
+        assert!(items.find_item("Hydroid Prime Set").is_none());
+        assert!(items.find_item("Hydroid Prime Systems").is_none());
+        let rauta = items.find_item("Rauta Prime Stock").unwrap().set.unwrap();
+        assert_eq!(rauta.platinum, Some(106.0));
+        assert_eq!(rauta.parts.len(), 4);
+        let future = items.find_item("Future Prime Blade").unwrap().set.unwrap();
+        assert_eq!(future.platinum, Some(85.0));
+        assert_eq!(future.parts.len(), 2);
+        assert!(future.parts.iter().all(|p| p.item.is_none()));
+        let forma = items.find_item("Forma Blueprint").unwrap().set.unwrap();
+        assert_eq!(forma.platinum, None);
+    }
+
+    #[test]
     fn merges_equipment_and_price_aliases_without_duplicate_or_prefix_matches() {
         let filtered = serde_json::from_value(serde_json::json!({
             "errors": [],
@@ -468,7 +600,9 @@ mod tests {
             "| 2 X Forma Blueprint",
             "' 2 XForma Blueprint |",
         ] {
-            assert_eq!(items.find_item(name).unwrap().name, "Forma Blueprint");
+            let item = items.find_item(name).unwrap();
+            assert_eq!(item.name, "Forma Blueprint");
+            assert_eq!(item.quantity, if name.contains("12") { 12 } else { 2 });
         }
     }
 

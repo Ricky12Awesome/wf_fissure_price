@@ -1,6 +1,8 @@
 pub mod args;
 pub mod cache;
 pub mod geometry;
+pub mod hud;
+pub mod inventory;
 pub mod overlay;
 mod util;
 pub mod watcher;
@@ -10,9 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use image::DynamicImage;
-use lib::ocr::reward_image_to_items;
+use lib::ocr::reward_image_to_slots_scaled;
 use lib::theme::Theme;
-use lib::util::{PIXEL_MARGIN_TOP, PIXEL_REWARD_HEIGHT, PIXEL_SINGLE_REWARD_WIDTH, get_scale};
+use lib::util::{PIXEL_MARGIN_TOP, get_scale};
 use lib::wfinfo::Items;
 use log::{debug, warn};
 use overlay::backend::{OverlayBackend, OverlayMethod, get_backend};
@@ -268,27 +270,19 @@ pub async fn extract_reward_image<'a>(
     theme: Option<&'a Theme>,
 ) -> anyhow::Result<Option<Overlay<'a>>> {
     let scale = get_scale(&image)?;
-    let (items, theme) = reward_image_to_items(items, image, theme)?;
+    let (items, theme) = reward_image_to_slots_scaled(items, image, theme, scale)?;
 
-    if items.is_empty() {
+    if items.iter().all(Option::is_none) {
         warn!("No items detected");
         return Ok(None);
     }
 
-    for item in &items {
+    for item in items.iter().flatten() {
         debug!("Detected reward: {}", item.name);
     }
 
-    let max_len = items.iter().map(|item| item.name.len()).max().unwrap();
-    let highest = items
-        .iter()
-        .max_by_key(|item| item.platinum.unwrap_or_default().floor() as u32)
-        .unwrap();
-
     let overlay = Overlay {
         scale,
-        highest: highest.name.clone(),
-        max_len,
         items,
         theme,
     };
@@ -300,6 +294,7 @@ pub async fn activate_overlay(
     image: DynamicImage,
     settings: &ShowOverlaySettings,
 ) -> anyhow::Result<()> {
+    let limits = (image.width(), image.height());
     let Some(overlay) =
         extract_reward_image(image, &settings.items, settings.detection_theme.as_ref()).await?
     else {
@@ -312,7 +307,7 @@ pub async fn activate_overlay(
         ..overlay
     };
 
-    show_overlay(overlay, settings)
+    show_overlay(overlay, settings, limits)
 }
 
 #[derive(Debug, Clone)]
@@ -346,8 +341,23 @@ impl Default for ShowOverlaySettings {
     }
 }
 
-fn show_overlay(overlay: Overlay, settings: &ShowOverlaySettings) -> anyhow::Result<()> {
-    let scale = settings.scale.unwrap_or(overlay.scale);
+fn show_overlay(
+    overlay: Overlay,
+    settings: &ShowOverlaySettings,
+    limits: (u32, u32),
+) -> anyhow::Result<()> {
+    let scale = overlay.scale;
+    let panel = hud::render(
+        &overlay.items,
+        overlay.theme,
+        &hud::load_font(None)?,
+        scale,
+        limits,
+    )?;
+    if let Some(path) = &settings.save_path {
+        panel.save(path)?;
+        return Ok(());
+    }
     let margin = if settings.scale_margin {
         settings.margin.scale(scale)
     } else {
@@ -355,23 +365,23 @@ fn show_overlay(overlay: Overlay, settings: &ShowOverlaySettings) -> anyhow::Res
     };
 
     let conf = OverlayConf {
-        width: ((PIXEL_SINGLE_REWARD_WIDTH * overlay.items.len() as f32) * scale) as u32,
-        height: ((PIXEL_REWARD_HEIGHT / 2.0) * scale) as u32,
+        width: panel.width(),
+        height: panel.height(),
         anchor: settings.anchor,
         margin,
         save_path: settings.save_path.clone(),
         close_handle: settings.close_handle.clone(),
     };
 
-    let method = if settings.save_path.is_some() {
-        OverlayMethod::Image
-    } else {
-        settings.method
-    };
-
-    let mut backend = get_backend(method).ok_or_else(|| anyhow::anyhow!("Backend not found"))?;
-
-    backend.run(conf, overlay)?;
+    let mut backend =
+        get_backend(settings.method).ok_or_else(|| anyhow::anyhow!("Backend not found"))?;
+    backend.run(
+        conf,
+        overlay::Panel {
+            pixels: panel.into(),
+            texture: None,
+        },
+    )?;
 
     Ok(())
 }

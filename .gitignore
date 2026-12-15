@@ -16,3 +16,4 @@ filtered_items.json
 !lib/tests/fixtures/deadlock-c-header.png
 !lib/tests/fixtures/lotus-header.png
 .idea
+!assets/reward-icons.png
