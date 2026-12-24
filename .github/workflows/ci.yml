@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  headless-tests:
+    name: Headless tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      # Run the Vulkan tests in software on Mesa Lavapipe.
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+      # The runner has several Clang versions. Without this, bindgen loads the
+      # newest libclang with the headers of the default clang (21) and fails.
+      LIBCLANG_PATH: /usr/lib/llvm-21/lib
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake mold pkg-config \
+            libclang-21-dev libleptonica-dev libtesseract-dev tesseract-ocr-eng \
+            libegl-dev libwayland-dev libxkbcommon-dev \
+            glslang-tools libvulkan-dev libx11-dev libxcb1-dev libxcb-xfixes0-dev \
+            mesa-vulkan-drivers vulkan-validationlayers \
+            fonts-dejavu-core python3-pil
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust tests
+        run: cargo test --workspace --locked
+
+      - name: Launcher tests
+        run: tests/test-launcher.sh
+
+      - name: Build Vulkan layer
+        run: |
+          cmake -S layer -B target/layer -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/layer --parallel
+
+      - name: Vulkan layer tests
+        run: ctest --test-dir target/layer --output-on-failure --no-tests=error
+
+      - name: Game service integration test
+        run: |
+          cargo build --locked --package cli --bin wffp-cli
+          tests/test-game-service.py

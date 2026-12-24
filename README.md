@@ -31,17 +31,28 @@ application ID.
 Registration also works with `GTK_USE_PORTAL=1`.
 
 ### Pricing Data
-- https://api.warframestat.us/wfinfo/prices (Platinum)
-- https://api.warframestat.us/wfinfo/filtered_items (Ducats)
+- https://api.warframestat.us/wfinfo/prices (platinum)
+- https://api.warframestat.us/wfinfo/filtered_items (ducats, vault status and
+  the item list)
 
-At launch, `wffp-hud` checks `prices.json` and `filtered_items.json` in
+At launch, WFFP checks `prices.json` and `filtered_items.json` in
 `$XDG_CACHE_HOME/wffp` (normally `~/.cache/wffp`). Each file is downloaded
-if missing or at least 48 hours old. A corrupt cache triggers an immediate
-refresh. If initial downloads fail and no usable data is available, the game
-still launches with the reward HUD disabled, and WFFP sends a desktop
-notification via `notify-send` (libnotify). Usable stale data remains available
-while failed feeds are retried every five minutes during the game. The HUD
-recovers automatically when usable data is downloaded.
+if missing, corrupt or at least 48 hours old. The two are independent: if one
+download fails, the other is still used and saved.
+
+Rewards are shown with whatever data is available:
+- If a download fails, usable cached data is kept, even when it is stale.
+- Without platinum prices, cards show ducats and vault status. New parts that
+  only the price list contains read `Unrecognized`.
+- Without ducats and vault status, cards show platinum prices and mark the rest
+  as unknown.
+- With neither, the game still launches with the reward HUD disabled. The F8
+  theme test keeps working. Desktop mode exits with an error.
+
+WFFP sends one desktop notification per session via `notify-send` (libnotify)
+saying what is missing or stale. In game mode, failed downloads are retried every
+five minutes and the HUD picks up new data without a restart. Desktop mode
+downloads only at startup, so restart it to try again.
 
 New Prime parts can appear in prices before the equipment list catches up.
 The HUD shows their platinum price and marks unknown ducat and vault data
@@ -116,6 +127,9 @@ scripts/install-hud --with-32               # also build a layer for 32-bit game
 # Or: scripts/install-hud --prefix /absolute/install/prefix
 ```
 
+`CARGO_TARGET_DIR` is respected. A relative value is resolved from the repository
+root.
+
 Add the installation's `bin` directory to `PATH`. Steam launch options:
 
 ```text
@@ -136,6 +150,8 @@ wffp-hud /path/to/game arg1 arg2
 The CLI starts the game with the layer enabled for that process tree only, and
 keeps OCR, pricing and font rendering in a separate worker. It preserves the
 game command's exit status and removes its private session files on exit.
+Once the game has started, HUD failures such as a full `/tmp` are logged and never
+end the game.
 No game files or binaries are patched. The layer captures the game's presented
 swapchain image **before** compositing the HUD into that same image. It creates
 no window, Wayland surface, desktop screenshot request, or input grab. It works
@@ -150,8 +166,11 @@ finishes). Cancellation and capture errors also restore it. A 250 ms watchdog
 restores it if rendering pauses; capture proceeds normally when hiding is
 unavailable or times out. Native Wayland surfaces currently have no cursor-hiding
 implementation. Desktop screenshot-portal capture is unchanged.
-The EE.log watcher also triggers capture/close when the default Steam Warframe
-log exists. Automatic activation retains a deliberate 1.5-second delay for the
+The EE.log watcher also triggers capture/close. It finds the log through
+`STEAM_COMPAT_DATA_PATH`, which Steam sets for launch commands in any library,
+and otherwise looks in the default Steam library. Use `--ee-log FILE` to choose
+the log yourself, for example in desktop mode with the game on another drive.
+Automatic activation retains a deliberate 1.5-second delay for the
 reward screen to appear; hotkey activation skips that delay.
 The delay starts at `ProjectionRewardChoice.lua: Got rewards`, when reward data
 is ready. Generic countdown expiration/closure and early UI-creation messages
@@ -165,8 +184,9 @@ X11/Xwayland shortcuts are observed inside the game without grabbing
 keys; modifiers such as `Ctrl+Home` work. For native Wayland surfaces, `auto`
 switches to the global-shortcut portal, which may require the compositor's normal
 shortcut authorization. `--game-shortcut portal` forces that path, and `none`
-disables shortcuts. Gamescope's Xwayland display is queried inside the game, not
-from the CLI's outer desktop environment.
+disables shortcuts. If the portal is unavailable, WFFP logs an error and the game
+and automatic captures continue without the shortcut. Gamescope's Xwayland display
+is queried inside the game, not from the CLI's outer desktop environment.
 
 Press **F8** on **Options → Interface → Customize UI Theme → Theme** to toggle a
 theme/OCR test overlay. It crops only the title after the `+`, samples repeated
@@ -256,6 +276,12 @@ env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir target/layer --output-on-fail
 cargo build --package cli --bin wffp-cli
 tests/test-game-service.py                  # additionally requires Python Pillow
 ```
+
+GitHub Actions runs these checks on pull requests and pushes to `main`, using Mesa
+Lavapipe for the Vulkan tests. `.github/workflows/ci.yml` lists the required
+Ubuntu packages. If several Clang versions are installed and `leptonica-sys` fails
+with `unknown type name 'atomic_int'`, set `LIBCLANG_PATH` to the library directory
+of your default `clang`, for example `/usr/lib/llvm-21/lib`.
 
 The Vulkan tests require the Khronos validation layer. The offscreen-image test
 exercises the production GPU shader and capture path across all supported formats,

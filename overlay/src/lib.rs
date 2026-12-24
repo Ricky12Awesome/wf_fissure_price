@@ -102,6 +102,8 @@ pub struct OverlayConf {
     pub height: u32,
     pub save_path: Option<PathBuf>,
     #[serde(skip)]
+    /// Set to close the overlay, even before it is shown. Backends never clear
+    /// it, so every overlay needs a new one.
     pub close_handle: Arc<AtomicBool>,
 }
 

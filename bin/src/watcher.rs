@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
@@ -8,12 +10,33 @@ use std::time::{Duration, Instant};
 use log::{debug, warn};
 use notify::{Config, EventKind, RecursiveMode, Watcher};
 
-pub fn get_default_ee_log_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap()
-        .join("Steam/steamapps/compatdata/230410/pfx/drive_c")
-        .join("users/steamuser/AppData/Local/Warframe")
-        .join("EE.log")
+/// Locate EE.log: an explicit path, then the Proton prefix Steam passes to the
+/// launch command (whichever library holds the game), then the default library.
+pub fn ee_log_path(path: Option<&Path>) -> PathBuf {
+    resolve_ee_log(
+        path,
+        std::env::var_os("STEAM_COMPAT_DATA_PATH"),
+        dirs::data_local_dir(),
+    )
+}
+
+fn resolve_ee_log(
+    path: Option<&Path>,
+    compat_data: Option<OsString>,
+    data_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(path) = path {
+        return path.to_owned();
+    }
+    compat_data
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            data_dir
+                .unwrap_or_default()
+                .join("Steam/steamapps/compatdata/230410")
+        })
+        .join("pfx/drive_c/users/steamuser/AppData/Local/Warframe/EE.log")
 }
 
 pub const AUTO_CAPTURE_DELAY: Duration = Duration::from_millis(1500);
@@ -72,11 +95,19 @@ pub fn log_watcher(
     activate: impl Fn(),
     deactivate: impl Fn(),
 ) -> anyhow::Result<()> {
-    watch_events(file, |event| match event {
-        RewardEvent::Ready => activate(),
-        RewardEvent::Selected | RewardEvent::Closed => deactivate(),
-        RewardEvent::MissionReset => {}
+    let selecting = Cell::new(false);
+    watch_events(file, |event| match selection_change(&selecting, event) {
+        Some(true) => activate(),
+        Some(false) => deactivate(),
+        None => {}
     })
+}
+
+/// Whether an event opens or closes the reward selection. Aborting a mission ends
+/// an open selection without a close message, but otherwise says nothing about it.
+fn selection_change(selecting: &Cell<bool>, event: RewardEvent) -> Option<bool> {
+    let was_selecting = selecting.replace(event == RewardEvent::Ready);
+    (event != RewardEvent::MissionReset || was_selecting).then_some(selecting.get())
 }
 
 pub fn watch_events(file: impl AsRef<Path>, emit: impl Fn(RewardEvent)) -> anyhow::Result<()> {
@@ -336,6 +367,49 @@ mod tests {
                     RewardEvent::Ready,
                     RewardEvent::Closed
                 ]
+            );
+        }
+    }
+
+    #[test]
+    fn mission_reset_closes_only_an_open_selection() {
+        let selecting = Cell::new(false);
+        let changes = [
+            RewardEvent::MissionReset,
+            RewardEvent::Ready,
+            RewardEvent::MissionReset,
+            RewardEvent::MissionReset,
+            RewardEvent::Ready,
+            RewardEvent::Selected,
+            RewardEvent::MissionReset,
+        ]
+        .map(|event| selection_change(&selecting, event));
+        assert_eq!(
+            changes,
+            [None, Some(true), Some(false), None, Some(true), Some(false), None]
+        );
+    }
+
+    #[test]
+    fn ee_log_prefers_the_flag_then_the_steam_prefix_then_the_default_library() {
+        let log = "pfx/drive_c/users/steamuser/AppData/Local/Warframe/EE.log";
+        let prefix = "/games/SteamLibrary/steamapps/compatdata/230410";
+        let resolve = |path: Option<&str>, compat: Option<&str>| {
+            resolve_ee_log(
+                path.map(Path::new),
+                compat.map(OsString::from),
+                Some("/home/tenno/.local/share".into()),
+            )
+        };
+        assert_eq!(
+            resolve(Some("/logs/EE.log"), Some(prefix)),
+            Path::new("/logs/EE.log")
+        );
+        assert_eq!(resolve(None, Some(prefix)), Path::new(prefix).join(log));
+        for unset in [None, Some("")] {
+            assert_eq!(
+                resolve(None, unset),
+                Path::new("/home/tenno/.local/share/Steam/steamapps/compatdata/230410").join(log)
             );
         }
     }

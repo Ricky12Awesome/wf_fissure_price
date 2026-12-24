@@ -76,8 +76,6 @@ impl WaylandOverlayBackend {
     ) -> Result<(), crate::Error> {
         log::debug!("Starting Wayland overlay");
 
-        conf.close_handle.store(false, Ordering::SeqCst);
-
         // Wayland Impl
         let conn = Connection::connect_to_env().map_err(WaylandError::from)?;
         let backend = conn.backend();
@@ -234,8 +232,6 @@ impl WaylandOverlayBackend {
         drop(wl_egl_surface);
         wl_surface.destroy();
         conn.flush().map_err(WaylandError::from)?;
-
-        conf.close_handle.store(false, Ordering::SeqCst);
 
         Ok(())
     }

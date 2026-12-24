@@ -226,6 +226,15 @@ fn part_key(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+// Untradable rewards have no price listing, so only filtered_items names them.
+const IGNORED_REWARDS: [&str; 5] = [
+    "Forma Blueprint",
+    "Ayatan Amber Star",
+    "Exilus Weapon Adapter Blueprint",
+    "Kuva",
+    "Riven Sliver",
+];
+
 #[derive(Default, Debug, Clone)]
 pub struct Items {
     items: Vec<Item>,
@@ -235,17 +244,28 @@ pub struct Items {
 
 impl Items {
     pub fn new(price_items: PriceItems, filtered_items: FilteredItems) -> Self {
-        let FilteredItems {
-            eqmt,
-            ignored_items,
-            ..
-        } = filtered_items;
+        Self::from_feeds(Some(price_items), Some(filtered_items))
+    }
 
+    /// Values from a missing feed stay unknown on the rewards the other one lists.
+    pub fn from_feeds(prices: Option<PriceItems>, filtered: Option<FilteredItems>) -> Self {
         // WFInfo supplies live values and OCR candidates. The bundled recipes
         // only enrich known rewards, never add stale candidates to the OCR pool.
         let mut sets: HashMap<String, RewardSet> =
             serde_json::from_str(include_str!("../../assets/sets.json")).expect("valid recipes");
         let mut parts = HashMap::new();
+        let (eqmt, ignored) = match filtered {
+            Some(f) => (f.eqmt, f.ignored_items.into_keys().collect()),
+            None => {
+                // The exception: without the feed's part list, an unpriced part would
+                // match a similar priced one (Galariak as Gara) and show its price.
+                for part in sets.values().flat_map(|set| &set.parts) {
+                    let item = Item::new(part.name.clone(), None, None, false, None);
+                    parts.insert(part_key(&part.name).to_owned(), item);
+                }
+                (HashMap::new(), IGNORED_REWARDS.map(String::from).to_vec())
+            }
+        };
         for (family, equipment) in eqmt {
             sets.entry(family)
                 .or_insert_with(|| RewardSet::unmapped(equipment.parts.keys()));
@@ -255,7 +275,7 @@ impl Items {
                 parts.insert(key, item);
             }
         }
-        for name in ignored_items.into_keys() {
+        for name in ignored {
             let key = part_key(&name).to_owned();
             parts.insert(key, Item::new(name, None, None, true, false));
         }
@@ -263,7 +283,7 @@ impl Items {
         // Prices can include new Prime parts before filtered_items lists them.
         // Join by part, never by prefix or by the price of the complete set.
         let mut set_prices = HashMap::new();
-        for price in price_items {
+        for price in prices.unwrap_or_default() {
             if let Some(family) = price.name.strip_suffix(" Set") {
                 set_prices.insert(family.to_owned(), price.custom_avg);
                 continue;
@@ -373,8 +393,10 @@ impl Items {
                 continue;
             }
 
-            let mut display_names = vec![normalize(&item.name)];
-            if has_blueprint_alias(&item.name) {
+            // Price-only names keep the "Blueprint" that the equipment feed omits.
+            let base = part_key(&item.name);
+            let mut display_names = vec![normalize(base)];
+            if has_blueprint_alias(base) {
                 display_names.push(format!("{}blueprint", display_names[0]));
             }
 
@@ -507,6 +529,74 @@ mod tests {
         assert_eq!(ignored.platinum, None);
         assert!(items.find_item("Rauta Prime Set").is_none());
         assert!(items.find_item("Gotva Prime").is_none());
+    }
+
+    #[test]
+    fn prices_alone_identify_rewards_with_unknown_ducats_and_vault_status() {
+        let prices = [
+            ("Caliban Prime Set", 60.0),
+            ("Caliban Prime Chassis Blueprint", 2.2),
+            ("Kompressa Prime Reciever", 6.0),
+            ("Lex Prime Blueprint", 4.0),
+            ("Gara Prime Blueprint", 3.0),
+            ("Future Prime Systems Blueprint", 5.0),
+        ]
+        .map(|(name, custom_avg)| PriceItem {
+            name: name.into(),
+            custom_avg,
+        });
+        let items = Items::from_feeds(Some(prices.into()), None);
+        for (text, price) in [
+            ("Caliban Prime Chassis Blueprint", 2.2),
+            ("Caliban Prime Chassis", 2.2),
+            ("Kompressa Prime Receiver", 6.0),
+            ("Lex Prime Blueprint", 4.0),
+            ("Future Prime Systems Blueprint", 5.0),
+            ("Future Prime Systems", 5.0),
+        ] {
+            let item = items.find_item(text).unwrap();
+            assert_eq!(item.platinum, Some(price), "{text}");
+            assert_eq!((item.ducats, item.vaulted), (None, None), "{text}");
+            assert!(!item.ignored, "{text}");
+        }
+        let set = items
+            .find_item("Caliban Prime Chassis")
+            .unwrap()
+            .set
+            .unwrap();
+        assert_eq!(set.platinum, Some(60.0));
+        // Known parts without a price stay unknown instead of matching Gara's.
+        let unpriced = items.find_item("Galariak Prime Blueprint").unwrap();
+        assert_eq!(unpriced.name, "Galariak Prime Blueprint");
+        assert_eq!((unpriced.platinum, unpriced.ducats), (None, None));
+        for name in IGNORED_REWARDS {
+            let item = items.find_item(name).unwrap();
+            assert!(item.ignored, "{name}");
+            assert_eq!((item.platinum, item.ducats), (None, None), "{name}");
+        }
+        let forma = items.find_item("2 X Forma Blueprint").unwrap();
+        assert_eq!(forma.quantity, 2);
+        assert!(forma.set.is_some());
+    }
+
+    #[test]
+    fn filtered_items_alone_identify_rewards_with_unknown_platinum() {
+        let filtered = serde_json::from_value(serde_json::json!({
+            "errors": [],
+            "relics": {"Lith": {}, "Neo": {}, "Meso": {}, "Axi": {}},
+            "eqmt": {"Hydroid Prime": {"type":"Warframes", "vaulted":true,
+                "parts":{"Hydroid Prime Chassis":{"ducats":15}}}},
+            "ignored_items": {"Forma Blueprint": {}}
+        }))
+        .unwrap();
+        let items = Items::from_feeds(None, Some(filtered));
+        let chassis = items.find_item("Hydroid Prime Chassis Blueprint").unwrap();
+        assert_eq!(chassis.platinum, None);
+        assert_eq!((chassis.ducats, chassis.vaulted), (Some(15), Some(true)));
+        assert_eq!(chassis.set.unwrap().platinum, None);
+        assert!(items.find_item("Forma Blueprint").unwrap().ignored);
+        // The feed's own list decides what is ignored whenever it is available.
+        assert!(items.find_item("Riven Sliver").is_none());
     }
 
     #[test]

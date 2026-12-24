@@ -12,7 +12,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 cd "$repo"
-cargo build --release --package cli --bin wffp-cli
+# CARGO_TARGET_DIR and Cargo configuration can move the build output, so take the
+# binary's path from Cargo instead of assuming target/release.
+messages=$(cargo build --release --package cli --bin wffp-cli --message-format=json-render-diagnostics)
+cli=$(printf '%s\n' "$messages" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
 cmake -S layer -B target/layer-install -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib
 cmake --build target/layer-install
 cmake --install target/layer-install
@@ -23,5 +26,5 @@ if [ "$with_32" = true ]; then
     cmake --install target/layer-install32
 fi
 install -d "$prefix/bin"
-install -m 755 target/release/wffp-cli scripts/wffp-hud "$prefix/bin/"
+install -m 755 "$cli" scripts/wffp-hud "$prefix/bin/"
 printf 'Installed. Add %s/bin to PATH, then use: wffp-hud COMMAND [ARGS...]\n' "$prefix"

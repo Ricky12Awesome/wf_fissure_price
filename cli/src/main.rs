@@ -1,32 +1,35 @@
+mod activation;
 mod game;
 mod logging;
 mod portal;
 
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use activation::{Activation, CloseHandle, Overlays};
 use bin::args::{ArgDetectionMethod, ArgShortcutMethod, Args};
 use bin::cache::get_items;
-use bin::watcher::{get_default_ee_log_path, log_watcher};
+use bin::watcher::{AUTO_CAPTURE_DELAY, ee_log_path, log_watcher};
 use bin::{ShortcutSettings, ShowOverlaySettings, take_screenshot};
 use lib::theme::DEFAULT_THEMES;
 use lib::util::get_scale;
 use lib::wfinfo::Items;
 use log::{debug, error};
 
-async fn activate(
-    items: Arc<Items>,
-    close_handle: Arc<AtomicBool>,
-    active_handle: Arc<AtomicBool>,
-    args: &Args,
-) -> anyhow::Result<()> {
+async fn activate(items: Arc<Items>, close_handle: CloseHandle, args: &Args) -> anyhow::Result<()> {
     let geometry_method = args.geometry.method.clone();
 
     let image = match &args.image {
         None => take_screenshot(geometry_method).await?,
         Some(image) => image::open(image)?,
     };
+
+    if close_handle.load(Ordering::SeqCst) {
+        debug!("Cancelled while capturing");
+        return Ok(());
+    }
 
     let scale = get_scale(&image)?;
 
@@ -57,13 +60,7 @@ async fn activate(
         overlay_theme,
     };
 
-    if !active_handle.load(Ordering::SeqCst) {
-        active_handle.store(true, Ordering::SeqCst);
-        bin::activate_overlay(image, &settings).await?;
-        active_handle.store(false, Ordering::SeqCst);
-    }
-
-    Ok(())
+    bin::activate_overlay(image, &settings).await
 }
 
 async fn run_program(args: Args) -> anyhow::Result<()> {
@@ -83,55 +80,47 @@ async fn run_program(args: Args) -> anyhow::Result<()> {
 
     let items = get_items(args.misc.prices.clone(), args.misc.filtered_items.clone()).await?;
     let items = Arc::new(items);
-    let close_handle = Arc::new(AtomicBool::new(false));
-    let active_handle = Arc::new(AtomicBool::new(false));
 
     if args.now {
-        activate(items, close_handle, active_handle, &args).await?;
+        activate(items, CloseHandle::default(), &args).await?;
 
         return Ok(());
     }
 
     let args = Arc::new(args);
     let shortcut_args = args.shortcut.clone();
+    let file = ee_log_path(args.ee_log.as_deref());
 
-    let callback_items = items.clone();
-    let callback_close_handle = close_handle.clone();
-    let callback_active_handle = active_handle.clone();
+    let overlays = Overlays::default();
 
-    let callback = move || {
+    let capture = move |activation: Activation, delay: Duration| {
         let args = args.clone();
-        let items = callback_items.clone();
-        let close_handle = callback_close_handle.clone();
-        let active_handle = callback_active_handle.clone();
+        let items = items.clone();
 
-        debug!("Attempting to activate");
-
-        if active_handle.load(Ordering::SeqCst) {
-            debug!("Already active, closing overlay");
-            close_handle.store(true, Ordering::SeqCst);
-            return;
-        }
-
+        // Neither the shortcut nor the log watcher may wait for a capture:
+        // both have to stay responsive to cancel it.
         std::thread::spawn(move || {
-            debug!("Activating overlay");
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            let result = rt.block_on(activate(
-                items,
-                close_handle.clone(),
-                active_handle.clone(),
-                &args,
-            ));
+            std::thread::sleep(delay);
+
+            let result = activation.run(|close_handle| {
+                debug!("Activating overlay");
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(activate(items, close_handle, &args))
+            });
 
             if let Err(err) = result {
-                active_handle.store(false, Ordering::SeqCst);
-                close_handle.store(true, Ordering::SeqCst);
-                error!("{err}");
+                error!("{err:#}");
             }
         });
     };
 
-    let shortcut_callback = callback.clone();
+    let shortcut_overlays = overlays.clone();
+    let shortcut_capture = capture.clone();
+    let shortcut_callback = move || match shortcut_overlays.toggle() {
+        Some(activation) => shortcut_capture(activation, Duration::ZERO),
+        None => debug!("Already active, closing overlay"),
+    };
+
     let shortcut = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -150,24 +139,14 @@ async fn run_program(args: Args) -> anyhow::Result<()> {
         }
     });
 
-    let watcher_callback = callback;
     let watcher = std::thread::spawn(move || {
-        let file = get_default_ee_log_path();
-
         log_watcher(
             file,
-            || {
-                if active_handle.load(Ordering::SeqCst) {
-                    close_handle.store(true, Ordering::SeqCst);
-                }
-
-                std::thread::sleep(bin::watcher::AUTO_CAPTURE_DELAY);
-
-                watcher_callback();
+            || match overlays.schedule() {
+                Some(activation) => capture(activation, AUTO_CAPTURE_DELAY),
+                None => debug!("Already active, ignoring automatic trigger"),
             },
-            || {
-                close_handle.store(true, Ordering::SeqCst);
-            },
+            || overlays.close(),
         )
     });
 

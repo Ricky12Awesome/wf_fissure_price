@@ -10,12 +10,12 @@ use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ab_glyph::FontArc;
 use anyhow::{Context, bail, ensure};
 use bin::args::{ArgDetectionMethod, Args};
+use bin::cache::GameItems;
 use bin::hud::{self, draw_text, load_font, text_width};
 use bin::inventory::{Inventory, MissionInventory, Pickup};
 use bin::overlay::OverlayAnchor;
@@ -25,6 +25,9 @@ use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use lib::theme::DEFAULT_THEMES;
 use lib::wfinfo::Items;
 use log::{debug, error, info, warn};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::task::{JoinError, JoinSet};
 
 struct Hud {
     bytes: Vec<u8>,
@@ -183,24 +186,27 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
-fn request_capture(dir: &Path, sequence: &AtomicU64) -> anyhow::Result<u64> {
-    request_capture_kind(dir, sequence, CaptureKind::Rewards)
-}
-
-fn request_capture_kind(
-    dir: &Path,
-    sequence: &AtomicU64,
-    kind: CaptureKind,
-) -> anyhow::Result<u64> {
-    let n = sequence.fetch_add(1, Ordering::SeqCst) + 1;
+fn request_capture(dir: &Path, sequence: &mut u64, kind: CaptureKind) -> anyhow::Result<u64> {
+    *sequence += 1;
     clear_huds(dir);
     if kind == CaptureKind::ThemeTest {
-        atomic_write(&dir.join("test-capture"), n.to_string().as_bytes())?;
+        atomic_write(&dir.join("test-capture"), sequence.to_string().as_bytes())?;
     } else {
         let _ = fs::remove_file(dir.join("test-capture"));
     }
-    atomic_write(&dir.join("capture"), n.to_string().as_bytes())?;
-    Ok(n)
+    atomic_write(&dir.join("capture"), sequence.to_string().as_bytes())?;
+    Ok(*sequence)
+}
+// The layer reads a missing request as idle, so closing also works on a full disk.
+fn end_capture(dir: &Path) -> anyhow::Result<()> {
+    let path = dir.join("capture");
+    atomic_write(&path, b"0").or_else(|_| Ok(fs::remove_file(path)?))
+}
+fn capture_pending(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("capture"))
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|n| n != 0)
 }
 fn clear_huds(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
@@ -211,28 +217,19 @@ fn clear_huds(dir: &Path) {
         }
     }
 }
-fn toggle(dir: &Path, sequence: &AtomicU64) -> anyhow::Result<()> {
-    toggle_kind(dir, sequence, CaptureKind::Rewards)
-}
-
-fn toggle_kind(dir: &Path, sequence: &AtomicU64, kind: CaptureKind) -> anyhow::Result<()> {
+fn toggle(dir: &Path, sequence: &mut u64, kind: CaptureKind) -> anyhow::Result<()> {
     let visible = fs::read_dir(dir)?
         .flatten()
         .any(|e| e.file_name().to_string_lossy().starts_with("hud-"));
-    let pending = fs::read_to_string(dir.join("capture"))
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .is_some_and(|n| n != 0);
-    if (visible || pending) && capture_kind(dir, sequence.load(Ordering::SeqCst)) == kind {
+    if (visible || capture_pending(dir)) && capture_kind(dir, *sequence) == kind {
         // Invalidate any OCR already in flight, even when closing.
-        sequence.fetch_add(1, Ordering::SeqCst);
+        *sequence += 1;
         clear_huds(dir);
         let _ = fs::remove_file(dir.join("test-capture"));
-        atomic_write(&dir.join("capture"), b"0")?;
+        end_capture(dir)
     } else {
-        request_capture_kind(dir, sequence, kind)?;
+        request_capture(dir, sequence, kind).map(drop)
     }
-    Ok(())
 }
 fn find_layer(args: &Args) -> anyhow::Result<PathBuf> {
     if let Some(dir) = args
@@ -458,16 +455,9 @@ fn render_test_hud(frame: &Frame, args: &Args, font: &FontArc) -> anyhow::Result
     Ok(Some(encode_hud(panel, (fw, fh), args, scale)))
 }
 
-async fn start_portal(
-    items: bin::cache::GameItems,
-    session: &Path,
-    sequence: &Arc<AtomicU64>,
-    args: &Args,
-) -> anyhow::Result<()> {
-    super::portal::init().await?;
-    let (session, sequence, trigger, test_trigger, id) = (
-        session.to_owned(),
-        sequence.clone(),
+/// Portal failures only cost the shortcut, never the game or automatic capture.
+fn start_portal(args: &Args, shortcuts: UnboundedSender<CaptureKind>) {
+    let (trigger, test_trigger, id) = (
         args.shortcut.trigger.clone(),
         args.test_shortcut_trigger.clone(),
         args.shortcut.id.clone(),
@@ -490,29 +480,320 @@ async fn start_portal(
                 "Test Warframe theme and header OCR",
             ),
         ];
-        if let Err(e) = bin::portal_shortcuts(&settings, |activated| {
-            if items.borrow().is_none() {
-                return;
-            }
-            let kind = if activated == test_id {
-                CaptureKind::ThemeTest
-            } else {
-                CaptureKind::Rewards
-            };
-            let result = match kind {
-                CaptureKind::Rewards => toggle(&session, &sequence),
-                CaptureKind::ThemeTest => toggle_kind(&session, &sequence, kind),
-            };
-            if let Err(e) = result {
-                error!("{e:#}");
-            }
-        })
-        .await
-        {
-            error!("Game shortcut failed: {e:#}");
+        let result = async {
+            super::portal::init().await?;
+            bin::portal_shortcuts(&settings, |activated| {
+                let _ = shortcuts.send(if activated == test_id {
+                    CaptureKind::ThemeTest
+                } else {
+                    CaptureKind::Rewards
+                });
+            })
+            .await
+        };
+        if let Err(e) = result.await {
+            error!("Portal shortcuts are unavailable: {e:#}");
         }
     });
-    Ok(())
+}
+
+/// Owns all capture state. Shortcuts, log events and OCR results are handled one
+/// at a time, so a finished result can never slip in behind a cancellation.
+struct HudSession {
+    dir: PathBuf,
+    args: Arc<Args>,
+    items: GameItems,
+    font: Arc<FontArc>,
+    shortcuts: UnboundedSender<CaptureKind>,
+    sequence: u64,
+    automatic: AutomaticCapture,
+    mission: MissionInventory,
+    selecting: bool,
+    choice: Option<Choice>,
+    jobs: JoinSet<OcrResult>,
+    toggles: HashMap<PathBuf, String>,
+    frames: HashMap<PathBuf, std::time::SystemTime>,
+    portal_started: bool,
+    capture_on_ready: bool,
+    start: Instant,
+    attached: bool,
+    warned: bool,
+}
+
+impl HudSession {
+    fn new(
+        dir: PathBuf,
+        args: Arc<Args>,
+        items: GameItems,
+        font: Arc<FontArc>,
+        shortcuts: UnboundedSender<CaptureKind>,
+    ) -> Self {
+        Self {
+            dir,
+            items,
+            font,
+            shortcuts,
+            sequence: 0,
+            automatic: AutomaticCapture::default(),
+            mission: MissionInventory::default(),
+            selecting: false,
+            choice: None,
+            jobs: JoinSet::new(),
+            toggles: HashMap::new(),
+            frames: HashMap::new(),
+            portal_started: false,
+            capture_on_ready: args.now,
+            start: Instant::now(),
+            attached: false,
+            warned: false,
+            args,
+        }
+    }
+
+    /// Runs until `stop` closes. An error means the HUD cannot continue; failures
+    /// of single actions, such as a full disk, are reported and retried on demand.
+    async fn run(
+        mut self,
+        mut events: UnboundedReceiver<RewardEvent>,
+        mut shortcuts: UnboundedReceiver<CaptureKind>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> anyhow::Result<()> {
+        if self.args.game_shortcut == "portal" {
+            self.start_portal();
+        }
+        let mut interval = tokio::time::interval(Duration::from_millis(30));
+        let result = loop {
+            let action = tokio::select! {
+                biased;
+                _ = &mut stop => break Ok(()),
+                Some(event) = events.recv() => self.reward_event(event),
+                Some(kind) = shortcuts.recv() => self.toggle(kind),
+                _ = tokio::time::sleep_until(self.automatic.deadline().into()), if self.automatic.pending.is_some() => {
+                    self.automatic_capture()
+                }
+                Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => self.finish_ocr(result),
+                _ = interval.tick() => match self.poll() {
+                    Ok(()) => Ok(()),
+                    // The layer can no longer reach us, and never will again.
+                    Err(e) => break Err(e).context("lost the HUD session directory"),
+                },
+            };
+            if let Err(e) = action {
+                warn!("Reward HUD: {e:#}");
+            }
+        };
+        self.jobs.shutdown().await;
+        result
+    }
+
+    fn start_portal(&mut self) {
+        start_portal(&self.args, self.shortcuts.clone());
+        self.portal_started = true;
+    }
+
+    fn toggle(&mut self, kind: CaptureKind) -> anyhow::Result<()> {
+        // The theme test only reads the menu header, so it needs no item data.
+        if kind == CaptureKind::Rewards && self.items.borrow().is_none() {
+            warn!("Cannot capture rewards: no price or item data is available yet");
+            return Ok(());
+        }
+        toggle(&self.dir, &mut self.sequence, kind)
+    }
+
+    fn reward_event(&mut self, event: RewardEvent) -> anyhow::Result<()> {
+        match event {
+            RewardEvent::Ready => {
+                self.selecting = true;
+                if capture_pending(&self.dir) {
+                    debug!("Automatic reward capture skipped: capture/HUD already active");
+                } else {
+                    self.automatic.schedule(self.sequence, Instant::now());
+                    debug!("Automatic reward capture scheduled after 1500 ms");
+                }
+            }
+            RewardEvent::Selected | RewardEvent::Closed | RewardEvent::MissionReset => {
+                if event == RewardEvent::MissionReset {
+                    self.mission = MissionInventory::default();
+                    self.choice = None;
+                    if !self.selecting {
+                        return Ok(());
+                    }
+                }
+                self.selecting = false;
+                if let Some(tracked) = self.choice.take()
+                    && event == RewardEvent::Selected
+                    && tracked.request == self.sequence
+                    && let Some(pickup) = tracked.finish(self.args.game_ui_scale)
+                {
+                    self.mission.record(pickup);
+                    debug!("Recorded selected reward for this mission");
+                }
+                self.automatic.pending = None;
+                self.sequence += 1;
+                clear_huds(&self.dir);
+                end_capture(&self.dir)?;
+                debug!("Reward selection closed; cancelled automatic capture and HUD");
+            }
+        }
+        Ok(())
+    }
+
+    fn automatic_capture(&mut self) -> anyhow::Result<()> {
+        if !self.automatic.take_due(self.sequence, Instant::now()) {
+            debug!("Automatic reward capture cancelled by manual action");
+        } else if self.items.borrow().is_none() {
+            debug!("Automatic reward capture skipped: no price or item data yet");
+        } else {
+            let request = request_capture(&self.dir, &mut self.sequence, CaptureKind::Rewards)?;
+            debug!("Automatic reward capture requested: request={request}");
+        }
+        Ok(())
+    }
+
+    fn finish_ocr(&mut self, result: Result<OcrResult, JoinError>) -> anyhow::Result<()> {
+        let (pid, request, result) = result.context("game OCR worker")?;
+        if request != self.sequence {
+            return Ok(());
+        }
+        match result {
+            Ok(Some(hud)) => {
+                // A manual capture can precede the buffered Ready line.
+                // Only a subsequent Ready/Selected cycle can credit it.
+                if hud.slots.iter().any(Option::is_some) {
+                    match Choice::start(&self.dir, &pid, request, hud.slots) {
+                        Ok(tracked) => self.choice = Some(tracked),
+                        Err(e) => warn!("Cannot track relic choice: {e:#}"),
+                    }
+                }
+                match atomic_write(&self.dir.join(format!("hud-{pid}")), &hud.bytes) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => warn!("Cannot show the reward HUD: {e:#}"),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warn!("Game OCR: {e:#}"),
+        }
+        debug!("No reward HUD produced for request={request}");
+        end_capture(&self.dir)
+    }
+
+    /// Reads what the layer left in the session directory. Files can be replaced
+    /// or removed at any time, so only losing the directory itself is an error.
+    fn poll(&mut self) -> std::io::Result<()> {
+        if self.capture_on_ready && self.items.borrow().is_some() {
+            self.capture_on_ready = false;
+            if let Err(e) = request_capture(&self.dir, &mut self.sequence, CaptureKind::Rewards) {
+                warn!("Cannot request a capture: {e:#}");
+            }
+        }
+        if let Some(tracked) = &mut self.choice {
+            if tracked.request == self.sequence {
+                tracked.sample(self.args.game_ui_scale);
+            } else {
+                self.choice = None;
+            }
+        }
+        if !self.attached && !self.warned && self.start.elapsed() > Duration::from_secs(20) {
+            warn!(
+                "No supported Vulkan swapchain attached yet; the game's launcher may still be open. If the game is running, check the Vulkan layer log for swapchain rejection details or installation problems."
+            );
+            self.warned = true;
+        }
+        for entry in fs::read_dir(&self.dir)?.flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            let name = name.to_string_lossy();
+            if name.starts_with("layer-") {
+                self.attached = true;
+            } else if name.starts_with("wayland-") {
+                if self.args.game_shortcut == "auto" && !self.portal_started {
+                    self.start_portal();
+                }
+            } else if name.contains('.') {
+                // An unfinished atomic write.
+            } else if name.starts_with("toggle-") {
+                self.layer_toggle(path, CaptureKind::Rewards);
+            } else if name.starts_with("test-toggle-") {
+                self.layer_toggle(path, CaptureKind::ThemeTest);
+            } else if let Some(pid) = name.strip_prefix("frame-") {
+                self.layer_frame(path, pid);
+            }
+        }
+        Ok(())
+    }
+
+    fn layer_toggle(&mut self, path: PathBuf, kind: CaptureKind) {
+        let Ok(value) = fs::read_to_string(&path) else {
+            return;
+        };
+        if self.toggles.get(&path) == Some(&value) {
+            return;
+        }
+        self.toggles.insert(path, value);
+        if let Err(e) = self.toggle(kind) {
+            warn!("Cannot toggle the HUD: {e:#}");
+        }
+    }
+
+    fn layer_frame(&mut self, path: PathBuf, pid: &str) {
+        let Ok((length, modified)) = fs::metadata(&path).and_then(|m| Ok((m.len(), m.modified()?)))
+        else {
+            return;
+        };
+        if self.frames.get(&path) == Some(&modified) || !self.jobs.is_empty() {
+            return;
+        }
+        self.frames.insert(path.clone(), modified);
+        if length > 24 + 4 * 16 + MAX_PIXELS * 4 {
+            warn!("oversized layer frame ignored");
+            return;
+        }
+        let read_start = Instant::now();
+        let frame = match fs::read(&path)
+            .context("read game frame")
+            .and_then(|bytes| decode_frame(&bytes))
+        {
+            Ok(frame) => frame,
+            Err(e) => {
+                warn!("Ignoring invalid layer frame: {e:#}");
+                return;
+            }
+        };
+        debug!(
+            "Frame read/decode timing: request={}, {:.2} ms, {length} bytes",
+            frame.request,
+            read_start.elapsed().as_secs_f64() * 1000.0
+        );
+        if frame.request != self.sequence {
+            return;
+        }
+        let kind = capture_kind(&self.dir, frame.request);
+        let inventory = match kind {
+            CaptureKind::Rewards => self.mission.load(),
+            CaptureKind::ThemeTest => None,
+        };
+        let (args, font, pid) = (self.args.clone(), self.font.clone(), pid.to_owned());
+        let items = self.items.borrow().clone();
+        self.jobs.spawn_blocking(move || {
+            let start = Instant::now();
+            let request = frame.request;
+            let hud = match kind {
+                CaptureKind::Rewards => items
+                    .context("no price or item data")
+                    .and_then(|items| render_hud(frame, &args, &items, &font, inventory.as_ref())),
+                CaptureKind::ThemeTest => render_test_hud(&frame, &args, &font).map(|result| {
+                    result.map(|bytes| Hud {
+                        bytes,
+                        slots: vec![],
+                    })
+                }),
+            };
+            debug!(
+                "OCR/HUD timing: request={request}, {:.2} ms",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            (pid, request, hud)
+        });
+    }
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -532,26 +813,20 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .prefix("wffp-hud-")
         .tempdir_in(std::env::temp_dir())?;
     let session = dir.path().to_owned();
-    let sequence = Arc::new(AtomicU64::new(0));
     let shortcut = match args.game_shortcut.as_str() {
         // The layer observes the game's display environment, which can differ
         // from this launcher under gamescope/Proton. A native Wayland surface
-        // asks for the portal below, after it actually exists.
+        // asks for the portal later, after it actually exists.
         "auto" => "x11",
         method => method,
     };
-    let mut portal_started = false;
-    if shortcut == "portal" {
-        start_portal(items.clone(), &session, &sequence, &args).await?;
-        portal_started = true;
-    }
-    // Deliver log transitions promptly; the main loop owns the delayed capture,
+    // Deliver log transitions promptly; the HUD session owns the delayed capture,
     // so closes and manual shortcuts can cancel it while the delay is running.
-    let (auto_tx, mut auto_rx) = tokio::sync::mpsc::unbounded_channel();
-    let log = bin::watcher::get_default_ee_log_path();
+    let (event_tx, event_rx) = unbounded_channel();
+    let log = bin::watcher::ee_log_path(args.ee_log.as_deref());
     std::thread::spawn(move || {
         if let Err(e) = bin::watcher::watch_events(log, move |event| {
-            let _ = auto_tx.send(event);
+            let _ = event_tx.send(event);
         }) {
             warn!("EE.log watcher: {e:#}");
         }
@@ -564,8 +839,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     } else {
         format!("VK_LAYER_WFFP_hud:{existing}")
     };
+    // Not killed on drop: only the player may end the game, not a failure here.
     let mut child = tokio::process::Command::new(&args.command[0]);
-    child.kill_on_drop(true);
     if let Some(path) = &args.log {
         // Proton may redirect stderr again; the layer appends its own messages
         // directly to this absolute path, independent of the game's working directory.
@@ -590,168 +865,33 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         child.env("WFFP_TIMINGS", "1");
     }
     let mut child = child.spawn().context("could not launch game command")?;
-    let args = Arc::new(args);
-    let mut interval = tokio::time::interval(Duration::from_millis(30));
-    let mut toggles = HashMap::<PathBuf, String>::new();
-    let mut frames = HashMap::<PathBuf, std::time::SystemTime>::new();
-    let mut jobs: tokio::task::JoinSet<OcrResult> = tokio::task::JoinSet::new();
-    let start = Instant::now();
-    let mut attached = false;
-    let mut warned = false;
-    let mut automatic = AutomaticCapture::default();
-    let mut mission = MissionInventory::default();
-    let mut selecting = false;
-    let mut choice: Option<Choice> = None;
-    let mut capture_on_ready = args.now;
-    let status = loop {
-        tokio::select! {
-            biased;
-            status = child.wait() => break status?,
-            signal = tokio::signal::ctrl_c() => {
-                signal?;
-                let _ = child.start_kill();
-                break child.wait().await?;
-            }
-            Some(event) = auto_rx.recv() => {
-                if items.borrow().is_none() { continue; }
-                match event {
-                    RewardEvent::Ready => {
-                        selecting = true;
-                        let pending = fs::read_to_string(session.join("capture"))
-                            .ok().and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n != 0);
-                        if !pending {
-                            automatic.schedule(sequence.load(Ordering::SeqCst), Instant::now());
-                            debug!("Automatic reward capture scheduled after 1500 ms");
-                        } else {
-                            debug!("Automatic reward capture skipped: capture/HUD already active");
-                        }
-                    }
-                    RewardEvent::Selected | RewardEvent::Closed | RewardEvent::MissionReset => {
-                        if event == RewardEvent::MissionReset {
-                            mission = MissionInventory::default();
-                            choice = None;
-                            if !selecting { continue; }
-                        }
-                        selecting = false;
-                        if let Some(tracked) = choice.take()
-                            && event == RewardEvent::Selected
-                            && tracked.request == sequence.load(Ordering::SeqCst)
-                            && let Some(pickup) = tracked.finish(args.game_ui_scale)
-                        {
-                            mission.record(pickup);
-                            debug!("Recorded selected reward for this mission");
-                        }
-                        automatic.pending = None;
-                        sequence.fetch_add(1, Ordering::SeqCst);
-                        clear_huds(&session);
-                        atomic_write(&session.join("capture"), b"0")?;
-                        debug!("Reward selection closed; cancelled automatic capture and HUD");
-                    }
-                }
-            }
-            _ = tokio::time::sleep_until(automatic.deadline().into()), if automatic.pending.is_some() => {
-                if automatic.take_due(sequence.load(Ordering::SeqCst), Instant::now()) {
-                    let request = request_capture(&session, &sequence)?;
-                    debug!("Automatic reward capture requested: request={request}");
-                } else {
-                    debug!("Automatic reward capture cancelled by manual action");
-                }
-            }
-            Some(result) = jobs.join_next(), if !jobs.is_empty() => {
-                match result {
-                    Ok((pid,request,result)) if sequence.load(Ordering::SeqCst) == request => {
-                        match result {
-                            Ok(Some(hud)) => {
-                                // A manual capture can precede the buffered Ready line.
-                                // Only a subsequent Ready/Selected cycle can credit it.
-                                if hud.slots.iter().any(Option::is_some) {
-                                    match Choice::start(&session, &pid, request, hud.slots) {
-                                        Ok(tracked) => choice = Some(tracked),
-                                        Err(e) => warn!("Cannot track relic choice: {e:#}"),
-                                    }
-                                }
-                                atomic_write(&session.join(format!("hud-{pid}")),&hud.bytes)?;
-                            }
-                            empty_or_error => {
-                                if let Err(e)=empty_or_error { warn!("Game OCR: {e:#}"); }
-                                debug!("No reward HUD produced for request={request}");
-                                atomic_write(&session.join("capture"),b"0")?;
-                            }
-                        }
-                    }
-                    Err(e) => warn!("Game OCR worker: {e}"),
-                    _ => {}
-                }
-            }
-            _ = interval.tick() => {
-                let current_items = items.borrow().clone();
-                if capture_on_ready && current_items.is_some() {
-                    request_capture(&session, &sequence)?;
-                    capture_on_ready = false;
-                }
-                if let Some(tracked) = &mut choice {
-                    if tracked.request == sequence.load(Ordering::SeqCst) {
-                        tracked.sample(args.game_ui_scale);
-                    } else {
-                        choice = None;
-                    }
-                }
-                if !attached && !warned && start.elapsed() > Duration::from_secs(20) {
-                    warn!("No supported Vulkan swapchain attached yet; the game's launcher may still be open. If the game is running, check the Vulkan layer log for swapchain rejection details or installation problems."); warned=true;
-                }
-                for entry in fs::read_dir(&session)?.flatten() {
-                    let path = entry.path(); let name = entry.file_name(); let name = name.to_string_lossy();
-                    if name.starts_with("layer-") { attached=true; }
-                    if name.starts_with("wayland-") && args.game_shortcut == "auto" && !portal_started {
-                        start_portal(items.clone(), &session,&sequence,&args).await?;
-                        portal_started=true;
-                    }
-                    if (name.starts_with("toggle-") || name.starts_with("test-toggle-")) && !name.contains('.') {
-                        let value = fs::read_to_string(&path)?;
-                        if toggles.get(&path) != Some(&value) {
-                            toggles.insert(path.clone(),value);
-                            if current_items.is_none() { continue; }
-                            let kind = if name.starts_with("test-toggle-") { CaptureKind::ThemeTest } else { CaptureKind::Rewards };
-                            toggle_kind(&session,&sequence,kind)?;
-                        }
-                    }
-                    if let Some(pid) = name.strip_prefix("frame-").filter(|s| s.chars().all(|c| c.is_ascii_digit())) {
-                        let Some(items) = &current_items else { continue };
-                        let modified=entry.metadata()?.modified()?;
-                        if frames.get(&path) == Some(&modified) || !jobs.is_empty() { continue; }
-                        frames.insert(path.clone(),modified);
-                        let metadata=entry.metadata()?;
-                        if metadata.len() > 24+4*16+MAX_PIXELS*4 { warn!("oversized layer frame ignored"); continue; }
-                        let read_start = Instant::now();
-                        let frame=match fs::read(&path).context("read game frame").and_then(|bytes|decode_frame(&bytes)) {
-                            Ok(frame)=>frame,
-                            Err(e)=>{warn!("Ignoring invalid layer frame: {e:#}");continue;}
-                        };
-                        debug!("Frame read/decode timing: request={}, {:.2} ms, {} bytes", frame.request, read_start.elapsed().as_secs_f64()*1000.0, metadata.len());
-                        if frame.request != sequence.load(Ordering::SeqCst) { continue; }
-                        let (args,items,font,pid)=(args.clone(),items.clone(),font.clone(),pid.to_owned());
-                        let kind = capture_kind(&session, frame.request);
-                        let inventory = if kind == CaptureKind::Rewards { mission.load() } else { None };
-                        jobs.spawn_blocking(move || {
-                            let start = Instant::now();
-                            let request = frame.request;
-                            let bytes=match kind {
-                                CaptureKind::Rewards => render_hud(frame,&args,&items,&font,inventory.as_ref()),
-                                CaptureKind::ThemeTest => render_test_hud(&frame,&args,&font)
-                                    .map(|result| result.map(|bytes| Hud { bytes, slots: vec![] })),
-                            };
-                            debug!("OCR/HUD timing: request={request}, {:.2} ms", start.elapsed().as_secs_f64()*1000.0);
-                            (pid,request,bytes)
-                        });
-                    }
-                }
-            }
+
+    // From here on the HUD is optional: it runs in its own task, whose errors and
+    // panics are reported while the game keeps running.
+    let (shortcut_tx, shortcut_rx) = unbounded_channel();
+    let (stop, stopped) = oneshot::channel();
+    let hud = HudSession::new(session.clone(), Arc::new(args), items, font, shortcut_tx);
+    let hud = tokio::spawn(async move {
+        let result = tokio::spawn(hud.run(event_rx, shortcut_rx, stopped)).await;
+        clear_huds(&session);
+        if let Err(e) = result.map_err(Into::into).flatten() {
+            let _ = end_capture(&session);
+            error!("Reward HUD disabled, the game keeps running: {e:#}");
+        }
+    });
+    let status = tokio::select! {
+        biased;
+        status = child.wait() => status,
+        Ok(()) = tokio::signal::ctrl_c() => {
+            let _ = child.start_kill();
+            child.wait().await
         }
     };
-    clear_huds(&session);
-    jobs.shutdown().await;
+    drop(stop);
+    let _ = hud.await;
     drop(dir);
     drop(ocr_session);
+    let status = status.context("could not wait for the game")?;
     std::process::exit(
         status
             .code()
@@ -791,6 +931,99 @@ mod tests {
             automatic.take_due(12, now + Duration::from_millis(4500)),
             "next cycle still activates"
         );
+    }
+
+    fn test_session(dir: &Path, items: Option<Items>) -> HudSession {
+        let args = <Args as clap::Parser>::parse_from(["wffp-cli", "--overlay-method", "game"]);
+        let font = load_font(args.game_font.as_deref()).unwrap();
+        HudSession::new(
+            dir.to_owned(),
+            Arc::new(args),
+            tokio::sync::watch::channel(items.map(Arc::new)).1,
+            Arc::new(font),
+            unbounded_channel().0,
+        )
+    }
+
+    fn ocr_result(request: u64) -> Result<OcrResult, JoinError> {
+        let hud = Hud {
+            bytes: b"finished".to_vec(),
+            slots: vec![],
+        };
+        Ok(("1".into(), request, Ok(Some(hud))))
+    }
+
+    #[test]
+    fn finished_ocr_never_revives_a_cancelled_hud() {
+        let dir = tempfile::tempdir().unwrap();
+        let hud = dir.path().join("hud-1");
+        let mut session = test_session(dir.path(), Some(Items::default()));
+        type Cancel = fn(&mut HudSession) -> anyhow::Result<()>;
+        let cancels: [Cancel; 2] = [
+            |session| session.toggle(CaptureKind::Rewards),
+            |session| session.reward_event(RewardEvent::Closed),
+        ];
+        for cancel in cancels {
+            session.toggle(CaptureKind::Rewards).unwrap();
+            let request = session.sequence;
+            cancel(&mut session).unwrap();
+            session.finish_ocr(ocr_result(request)).unwrap();
+            assert!(!hud.exists() && !capture_pending(dir.path()));
+
+            session.toggle(CaptureKind::Rewards).unwrap();
+            session.finish_ocr(ocr_result(session.sequence)).unwrap();
+            assert!(hud.exists(), "a current result is still shown");
+            cancel(&mut session).unwrap();
+            assert!(!hud.exists() && !capture_pending(dir.path()));
+        }
+    }
+
+    #[test]
+    fn theme_test_works_without_item_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = test_session(dir.path(), None);
+        session.toggle(CaptureKind::Rewards).unwrap();
+        assert!(!capture_pending(dir.path()));
+        // Exercise the layer's own shortcut path as well as the portal's.
+        fs::write(dir.path().join("test-toggle-1"), "1").unwrap();
+        session.poll().unwrap();
+        assert!(capture_pending(dir.path()));
+        assert!(capture_kind(dir.path(), session.sequence) == CaptureKind::ThemeTest);
+        fs::write(dir.path().join("toggle-1"), "1").unwrap();
+        session.poll().unwrap();
+        assert!(
+            capture_kind(dir.path(), session.sequence) == CaptureKind::ThemeTest,
+            "an unavailable reward capture must not replace the theme test"
+        );
+        session.toggle(CaptureKind::ThemeTest).unwrap();
+        assert!(!capture_pending(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn only_losing_the_session_directory_stops_the_hud() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session(dir.path(), Some(Items::default()));
+        // Requests cannot be written while a directory occupies their path.
+        fs::create_dir(dir.path().join("capture")).unwrap();
+        let (events, event_rx) = unbounded_channel();
+        let (shortcuts, shortcut_rx) = unbounded_channel();
+        let (_stop, stopped) = oneshot::channel();
+        let hud = tokio::spawn(session.run(event_rx, shortcut_rx, stopped));
+        shortcuts.send(CaptureKind::Rewards).unwrap();
+        events.send(RewardEvent::Closed).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!hud.is_finished(), "a failed action ended the HUD");
+        fs::remove_dir(dir.path().join("capture")).unwrap();
+        shortcuts.send(CaptureKind::Rewards).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(capture_pending(dir.path()), "the HUD did not recover");
+        dir.close().unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), hud)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("session directory"));
     }
 
     fn region_message(image: &DynamicImage, request: u64, rewards: bool, scale: f32) -> Vec<u8> {
@@ -862,22 +1095,22 @@ mod tests {
     #[test]
     fn theme_test_switches_modes_and_cancels_pending_results() {
         let dir = tempfile::tempdir().unwrap();
-        let sequence = AtomicU64::new(0);
-        toggle(dir.path(), &sequence).unwrap();
-        let reward_request = sequence.load(Ordering::SeqCst);
-        toggle_kind(dir.path(), &sequence, CaptureKind::ThemeTest).unwrap();
-        let test_request = sequence.load(Ordering::SeqCst);
+        let mut sequence = 0;
+        toggle(dir.path(), &mut sequence, CaptureKind::Rewards).unwrap();
+        let reward_request = sequence;
+        toggle(dir.path(), &mut sequence, CaptureKind::ThemeTest).unwrap();
+        let test_request = sequence;
         assert!(test_request > reward_request);
         assert!(capture_kind(dir.path(), reward_request) == CaptureKind::Rewards);
         assert!(capture_kind(dir.path(), test_request) == CaptureKind::ThemeTest);
         fs::write(dir.path().join("hud-1"), b"test overlay").unwrap();
-        toggle_kind(dir.path(), &sequence, CaptureKind::ThemeTest).unwrap();
-        assert!(sequence.load(Ordering::SeqCst) > test_request);
+        toggle(dir.path(), &mut sequence, CaptureKind::ThemeTest).unwrap();
+        assert!(sequence > test_request);
         assert!(!dir.path().join("hud-1").exists());
         assert_eq!(fs::read_to_string(dir.path().join("capture")).unwrap(), "0");
-        toggle_kind(dir.path(), &sequence, CaptureKind::ThemeTest).unwrap();
-        toggle(dir.path(), &sequence).unwrap();
-        assert!(capture_kind(dir.path(), sequence.load(Ordering::SeqCst)) == CaptureKind::Rewards);
+        toggle(dir.path(), &mut sequence, CaptureKind::ThemeTest).unwrap();
+        toggle(dir.path(), &mut sequence, CaptureKind::Rewards).unwrap();
+        assert!(capture_kind(dir.path(), sequence) == CaptureKind::Rewards);
         assert!(!dir.path().join("test-capture").exists());
         assert_ne!(fs::read_to_string(dir.path().join("capture")).unwrap(), "0");
     }
@@ -1078,23 +1311,23 @@ mod tests {
     #[test]
     fn toggle_cancels_ocr_before_a_hud_exists() {
         let dir = tempfile::tempdir().unwrap();
-        let sequence = AtomicU64::new(0);
-        toggle(dir.path(), &sequence).unwrap();
-        toggle(dir.path(), &sequence).unwrap();
+        let mut sequence = 0;
+        toggle(dir.path(), &mut sequence, CaptureKind::Rewards).unwrap();
+        toggle(dir.path(), &mut sequence, CaptureKind::Rewards).unwrap();
         assert_eq!(fs::read_to_string(dir.path().join("capture")).unwrap(), "0");
-        assert_eq!(sequence.load(Ordering::SeqCst), 2);
-        toggle(dir.path(), &sequence).unwrap();
+        assert_eq!(sequence, 2);
+        toggle(dir.path(), &mut sequence, CaptureKind::Rewards).unwrap();
         assert_eq!(fs::read_to_string(dir.path().join("capture")).unwrap(), "3");
     }
     #[test]
     fn toggle_invalidates_pending_ocr_and_closes_without_recapture() {
         let dir = tempfile::tempdir().unwrap();
-        let sequence = AtomicU64::new(0);
-        toggle(dir.path(), &sequence).unwrap();
+        let mut sequence = 0;
+        toggle(dir.path(), &mut sequence, CaptureKind::Rewards).unwrap();
         assert_eq!(fs::read_to_string(dir.path().join("capture")).unwrap(), "1");
         fs::write(dir.path().join("hud-1"), b"test").unwrap();
-        toggle(dir.path(), &sequence).unwrap();
-        assert_eq!(sequence.load(Ordering::SeqCst), 2);
+        toggle(dir.path(), &mut sequence, CaptureKind::Rewards).unwrap();
+        assert_eq!(sequence, 2);
         assert_eq!(fs::read_to_string(dir.path().join("capture")).unwrap(), "0");
         assert!(!dir.path().join("hud-1").exists());
     }

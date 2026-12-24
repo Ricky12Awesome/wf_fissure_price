@@ -1,17 +1,8 @@
 fn main() -> anyhow::Result<()> {
-    // let file = "/home/ricky/.local/share/Steam/steamapps/compatdata/230410/pfx/drive_c/users/steamuser/AppData/Local/Warframe/EE.log";
-    // let file = "examples/log_watcher.rs";
-
-    let warframe =
-        "Steam/steamapps/compatdata/230410/pfx/drive_c/users/steamuser/AppData/Local/Warframe";
-
-    let file = dirs::data_local_dir()
-        .unwrap()
-        .join(warframe)
-        .join("EE.log");
+    let file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
 
     bin::watcher::log_watcher(
-        file,
+        bin::watcher::ee_log_path(file.as_deref()),
         || {
             println!("e");
         },

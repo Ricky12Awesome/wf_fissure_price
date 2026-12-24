@@ -401,6 +401,12 @@ pub struct Args {
     /// TrueType/OpenType font for the in-game HUD
     pub game_font: Option<PathBuf>,
 
+    #[cfg_attr(feature = "clap", clap(long, value_name = "FILE"))]
+    /// Path to Warframe's EE.log, watched to capture rewards automatically
+    ///
+    /// [default: found through STEAM_COMPAT_DATA_PATH, otherwise Steam's default library]
+    pub ee_log: Option<PathBuf>,
+
     #[cfg_attr(feature = "clap", clap(trailing_var_arg = true))]
     #[serde(skip)]
     /// Game command and arguments (optionally after --), required by --overlay-method game

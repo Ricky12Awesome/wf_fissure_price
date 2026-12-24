@@ -14,7 +14,7 @@ async fn notify_failure(message: String) {
     let mut command = tokio::process::Command::new("notify-send");
     command
         .kill_on_drop(true)
-        .args(["--app-name=WFFP", "WFFP API request failed", &message]);
+        .args(["--app-name=WFFP", "WFFP pricing update failed", &message]);
     match tokio::time::timeout(Duration::from_secs(2), command.status()).await {
         Ok(Ok(status)) if status.success() => {}
         Ok(Ok(status)) => warn!("notify-send exited with {status}"),
@@ -146,11 +146,32 @@ impl Catalog {
         }
     }
 
+    /// One usable feed is enough: the cards show the other's values as unknown.
     fn items(&self) -> Option<Items> {
-        Some(Items::new(
-            self.prices.data.as_ref()?.clone(),
-            self.filtered.data.as_ref()?.clone(),
-        ))
+        let (prices, filtered) = (&self.prices.data, &self.filtered.data);
+        (prices.is_some() || filtered.is_some())
+            .then(|| Items::from_feeds(prices.clone(), filtered.clone()))
+    }
+
+    /// Describe missing and stale data after a failed refresh, in user terms.
+    fn status(&self) -> String {
+        let (prices, filtered) = (self.prices.data.is_some(), self.filtered.data.is_some());
+        let missing = match (prices, filtered) {
+            (false, false) => return "No usable pricing data available.".into(),
+            (false, true) => "Platinum prices are unavailable. Rewards show without them.",
+            (true, false) => "Ducats and vault status are unavailable. Rewards show without them.",
+            (true, true) => "",
+        };
+        let stale = match (
+            prices && self.prices.needs_refresh,
+            filtered && self.filtered.needs_refresh,
+        ) {
+            (true, true) => "Using stale cached platinum prices, ducats and vault status.",
+            (true, false) => "Using stale cached platinum prices.",
+            (false, true) => "Using stale cached ducats and vault status.",
+            (false, false) => "",
+        };
+        format!("{missing} {stale}").trim().to_owned()
     }
 
     async fn refresh(&mut self) -> anyhow::Result<()> {
@@ -158,13 +179,29 @@ impl Catalog {
             return Ok(());
         }
         let api = WfInfo::new()?;
+        self.refresh_with(
+            async || Ok(api.fetch_prices().await?),
+            async || Ok(api.fetch_filtered_items().await?),
+        )
+        .await
+    }
+
+    // Each feed is saved and used on its own, whatever happens to the other.
+    async fn refresh_with(
+        &mut self,
+        fetch_prices: impl AsyncFnOnce() -> anyhow::Result<PriceItems>,
+        fetch_filtered: impl AsyncFnOnce() -> anyhow::Result<FilteredItems>,
+    ) -> anyhow::Result<()> {
         let (prices, filtered) = tokio::join!(
-            self.prices.refresh(async || Ok(api.fetch_prices().await?)),
-            self.filtered
-                .refresh(async || Ok(api.fetch_filtered_items().await?)),
+            self.prices.refresh(fetch_prices),
+            self.filtered.refresh(fetch_filtered),
         );
-        prices.context("Failed to refresh prices")?;
-        filtered.context("Failed to refresh item details")
+        let prices = prices.context("Failed to refresh platinum prices");
+        let filtered = filtered.context("Failed to refresh ducats and vault status");
+        match (prices, filtered) {
+            (Err(prices), Err(filtered)) => anyhow::bail!("{prices:#}; {filtered:#}"),
+            (prices, filtered) => prices.and(filtered),
+        }
     }
 }
 
@@ -178,7 +215,8 @@ pub async fn get_items(
     prices: Option<PathBuf>,
     filtered_items: Option<PathBuf>,
 ) -> anyhow::Result<Items> {
-    load_items(Catalog::open(cache_dir(), prices, filtered_items)).await
+    let catalog = Catalog::open(cache_dir(), prices, filtered_items);
+    load_items(catalog, Catalog::refresh, notify_failure).await
 }
 
 pub async fn get_items_in(
@@ -186,15 +224,20 @@ pub async fn get_items_in(
     prices: Option<PathBuf>,
     filtered_items: Option<PathBuf>,
 ) -> anyhow::Result<Items> {
-    load_items(Catalog::open(Some(path), prices, filtered_items)).await
+    let catalog = Catalog::open(Some(path), prices, filtered_items);
+    load_items(catalog, Catalog::refresh, notify_failure).await
 }
 
-async fn load_items(mut catalog: Catalog) -> anyhow::Result<Items> {
-    if let Err(error) = catalog.refresh().await {
-        let items = catalog.items();
-        warn!("{error:#}");
-        notify_failure(format!("{error}. {}", cache_status(items.is_some()))).await;
-        return items.ok_or(error);
+async fn load_items(
+    mut catalog: Catalog,
+    refresh: impl AsyncFnOnce(&mut Catalog) -> anyhow::Result<()>,
+    notify: impl AsyncFnOnce(String),
+) -> anyhow::Result<Items> {
+    if let Err(error) = refresh(&mut catalog).await {
+        let status = catalog.status();
+        warn!("{status} {error:#}");
+        notify(status).await;
+        return catalog.items().ok_or(error);
     }
     catalog.items().context("Missing item data after refresh")
 }
@@ -226,14 +269,14 @@ async fn keep_updated(
             return;
         }
         let Err(error) = result else { return };
-        warn!("WFFP API refresh failed: {error:#}");
+        let mut status = catalog.status();
+        if !available {
+            status.push_str(" Reward HUD disabled until a download succeeds.");
+        }
+        status.push_str(" Retrying every 5 minutes.");
+        warn!("{status} {error:#}");
         if let Some(send) = notify.take() {
-            let status = if available {
-                "Using stale cached data."
-            } else {
-                "No usable cache. Reward HUD disabled until data is available."
-            };
-            send(format!("{status} Retrying every 5 minutes.")).await;
+            send(status).await;
         }
         tokio::select! {
             _ = tx.closed() => return,
@@ -303,18 +346,45 @@ mod tests {
         }
     }
 
+    fn prices() -> PriceItems {
+        vec![lib::wfinfo::PriceItem {
+            name: "Braton Prime Barrel".into(),
+            custom_avg: 12.0,
+        }]
+    }
+
+    fn filtered() -> FilteredItems {
+        serde_json::from_str(FILTERED).unwrap()
+    }
+
+    const FILTERED: &str = r#"{
+        "errors":["partially vaulted"],"relics":{"Lith":{},"Meso":{},"Neo":{},"Axi":{}},
+        "eqmt":{"Test":{"type":"Primary","vaulted":false,"parts":{"Braton Prime Barrel":{"ducats":15}}}},
+        "ignored_items":{"Forma Blueprint":{}}
+    }"#;
+
+    type Values = (Option<f32>, Option<usize>, Option<bool>);
+    const PRICES_ONLY: Values = (Some(12.0), None, None);
+    const FILTERED_ONLY: Values = (None, Some(15), Some(false));
+    const FULL: Values = (Some(12.0), Some(15), Some(false));
+
+    fn values(items: &Items) -> Values {
+        assert!(items.find_item("Forma Blueprint").unwrap().ignored);
+        let item = items.find_item("Braton Prime Barrel").unwrap();
+        (item.platinum, item.ducats, item.vaulted)
+    }
+
+    fn open(dir: &Path) -> Catalog {
+        Catalog::open(Some(dir.to_owned()), None, None)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn corrupt_cache_recovers_in_game_after_failed_and_empty_responses() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("prices.json"), "{").unwrap();
-        std::fs::write(dir.path().join("filtered_items.json"), r#"{
-            "errors":["partially vaulted"],"relics":{"Lith":{},"Meso":{},"Neo":{},"Axi":{}},
-            "eqmt":{"Test":{"type":"Primary","vaulted":false,"parts":{"Braton Prime Barrel":{"ducats":15}}}},
-            "ignored_items":{}
-        }"#).unwrap();
-        let catalog = Catalog::open(Some(dir.path().to_owned()), None, None);
-        assert!(catalog.items().is_none());
-        let (tx, rx) = tokio::sync::watch::channel(None);
+        std::fs::write(dir.path().join("filtered_items.json"), FILTERED).unwrap();
+        let catalog = open(dir.path());
+        let (tx, rx) = tokio::sync::watch::channel(catalog.items().map(Arc::new));
         let mut notification = String::new();
         let start = tokio::time::Instant::now();
         let mut attempts = vec![];
@@ -323,36 +393,159 @@ mod tests {
             tx,
             async |catalog| {
                 assert!(!catalog.filtered.needs_refresh);
-                assert!(rx.borrow().is_none());
+                // The HUD works from the usable feed before and between retries.
+                assert_eq!(values(rx.borrow().as_ref().unwrap()), FILTERED_ONLY);
                 attempts.push(start.elapsed().as_secs());
                 catalog
-                    .prices
-                    .refresh(async || match attempts.len() {
-                        1 => anyhow::bail!("offline"),
-                        2 => Ok(vec![]),
-                        3 => Ok(vec![lib::wfinfo::PriceItem {
-                            name: "Braton Prime Barrel".into(),
-                            custom_avg: 12.0,
-                        }]),
-                        _ => panic!("unexpected retry"),
-                    })
+                    .refresh_with(
+                        async || match attempts.len() {
+                            1 => anyhow::bail!("offline"),
+                            2 => Ok(vec![]),
+                            3 => Ok(prices()),
+                            _ => panic!("unexpected retry"),
+                        },
+                        async || panic!("unexpected refresh"),
+                    )
                     .await
             },
             async |message| notification = message,
         )
         .await;
         assert_eq!(attempts, [0, 300, 600]);
-        assert!(notification.contains("disabled"));
         assert_eq!(
-            rx.borrow()
-                .as_ref()
-                .unwrap()
-                .find_item("Braton Prime Barrel")
-                .unwrap()
-                .platinum,
-            Some(12.0)
+            notification,
+            "Platinum prices are unavailable. Rewards show without them. \
+             Retrying every 5 minutes."
         );
-        let repaired = Catalog::open(Some(dir.path().to_owned()), None, None);
-        assert!(!repaired.prices.needs_refresh);
+        assert_eq!(values(rx.borrow().as_ref().unwrap()), FULL);
+        assert!(!open(dir.path()).prices.needs_refresh);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn feeds_arriving_on_different_retries_are_used_and_saved_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = open(dir.path());
+        assert!(catalog.items().is_none());
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let mut notifications = vec![];
+        let mut seen = vec![];
+        keep_updated(
+            catalog,
+            tx,
+            async |catalog| {
+                seen.push(rx.borrow().as_ref().map(|items| values(items)));
+                let attempt = seen.len();
+                if attempt == 3 {
+                    let saved = open(dir.path());
+                    assert!(!saved.prices.needs_refresh);
+                    assert!(saved.filtered.data.is_none());
+                }
+                catalog
+                    .refresh_with(
+                        async || match attempt {
+                            1 => anyhow::bail!("offline"),
+                            2 => Ok(prices()),
+                            _ => panic!("unexpected refresh"),
+                        },
+                        async || match attempt {
+                            1 | 2 => anyhow::bail!("bad gateway"),
+                            3 => Ok(filtered()),
+                            _ => panic!("unexpected retry"),
+                        },
+                    )
+                    .await
+            },
+            async |message| notifications.push(message),
+        )
+        .await;
+        assert_eq!(seen, [None, None, Some(PRICES_ONLY)]);
+        assert_eq!(values(rx.borrow().as_ref().unwrap()), FULL);
+        assert_eq!(
+            notifications,
+            [
+                "No usable pricing data available. Reward HUD disabled until a \
+              download succeeds. Retrying every 5 minutes."
+            ]
+        );
+        let saved = open(dir.path());
+        assert!(!saved.prices.needs_refresh && !saved.filtered.needs_refresh);
+    }
+
+    #[tokio::test]
+    async fn desktop_mode_starts_with_one_feed_and_reports_both_failures() {
+        for (has_prices, has_filtered, expected, message) in [
+            (true, true, Some(FULL), ""),
+            (
+                true,
+                false,
+                Some(PRICES_ONLY),
+                "Ducats and vault status are unavailable. Rewards show without them.",
+            ),
+            (
+                false,
+                true,
+                Some(FILTERED_ONLY),
+                "Platinum prices are unavailable. Rewards show without them.",
+            ),
+            (false, false, None, "No usable pricing data available."),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut notification = String::new();
+            let result = load_items(
+                open(dir.path()),
+                async |catalog| {
+                    catalog
+                        .refresh_with(
+                            async || has_prices.then(prices).context("offline"),
+                            async || has_filtered.then(filtered).context("bad gateway"),
+                        )
+                        .await
+                },
+                async |message| notification = message,
+            )
+            .await;
+            assert_eq!(notification, message);
+            assert_eq!(result.as_ref().ok().map(values), expected);
+            if let Err(error) = result {
+                assert_eq!(
+                    error.to_string(),
+                    "Failed to refresh platinum prices: offline; \
+                     Failed to refresh ducats and vault status: bad gateway"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_separates_stale_from_missing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let (prices_path, filtered_path) = (
+            dir.path().join("prices.json"),
+            dir.path().join("filtered_items.json"),
+        );
+        Feed::save(&prices_path, &prices()).unwrap();
+        expire(&prices_path);
+        let catalog = open(dir.path());
+        assert_eq!(values(&catalog.items().unwrap()), PRICES_ONLY);
+        assert_eq!(
+            catalog.status(),
+            "Ducats and vault status are unavailable. Rewards show without them. \
+             Using stale cached platinum prices."
+        );
+        Feed::save(&filtered_path, &filtered()).unwrap();
+        assert_eq!(
+            open(dir.path()).status(),
+            "Using stale cached platinum prices."
+        );
+        expire(&filtered_path);
+        assert_eq!(
+            open(dir.path()).status(),
+            "Using stale cached platinum prices, ducats and vault status."
+        );
+        Feed::save(&prices_path, &prices()).unwrap();
+        assert_eq!(
+            open(dir.path()).status(),
+            "Using stale cached ducats and vault status."
+        );
     }
 }

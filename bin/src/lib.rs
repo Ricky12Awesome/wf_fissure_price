@@ -9,7 +9,7 @@ pub mod watcher;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::DynamicImage;
 use lib::ocr::reward_image_to_slots_scaled;
@@ -132,13 +132,50 @@ pub fn x11_shortcut_parser(
     }
 }
 
+/// Every modifier state in which a shortcut should fire, as requested first.
+///
+/// X11 matches a grab's modifiers exactly and counts active lock keys, so those
+/// need grabs of their own unless they are part of the shortcut.
+fn x11_grab_masks(
+    modifiers: x11rb::protocol::xproto::ModMask,
+    num_lock: Option<x11rb::protocol::xproto::ModMask>,
+) -> Vec<x11rb::protocol::xproto::ModMask> {
+    use x11rb::protocol::xproto::ModMask;
+
+    let mut masks = vec![modifiers];
+    for lock in [Some(ModMask::LOCK), num_lock].into_iter().flatten() {
+        if !masks.iter().any(|mask| *mask & lock == lock) {
+            masks.extend(masks.clone().into_iter().map(|mask| mask | lock));
+        }
+    }
+    masks
+}
+
+/// Find the modifier Num Lock is mapped to, which is not fixed by X11.
+///
+/// `modifiers` lists the keycodes of Shift, Lock, Control and Mod1 to Mod5, in
+/// that order and with the same number of (possibly unused) entries for each.
+fn x11_num_lock(
+    modifiers: &[u8],
+    num_lock_keycodes: &[u8],
+) -> Option<x11rb::protocol::xproto::ModMask> {
+    let keycodes_per_modifier = modifiers.len() / 8;
+    modifiers
+        .iter()
+        .position(|keycode| num_lock_keycodes.contains(keycode))
+        .map(|i| (1u16 << (i / keycodes_per_modifier)).into())
+}
+
 pub async fn x11_shortcut(
     settings: ShortcutSettings<'_>,
     callback: impl Fn(),
 ) -> anyhow::Result<()> {
     use x11rb::connection::Connection;
+    use x11rb::errors::ReplyError;
+    use x11rb::protocol::ErrorKind;
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
+    use xkbcommon::xkb::keysyms::KEY_Num_Lock;
 
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = &conn.setup().roots[screen_num];
@@ -151,24 +188,49 @@ pub async fn x11_shortcut(
 
     let (modmask, keysym) = x11_shortcut_parser(settings.preferred_trigger)?;
 
-    let keycode = mappings
-        .keysyms
-        .chunks(mappings.keysyms_per_keycode as usize)
-        .enumerate()
-        .find(|(_, keysyms)| keysyms.contains(&keysym.raw()))
-        .map(|(i, _)| i as u8 + min_keycode)
+    let keycodes = |keysym: u32| {
+        mappings
+            .keysyms
+            .chunks(mappings.keysyms_per_keycode as usize)
+            .enumerate()
+            .filter(move |(_, keysyms)| keysyms.contains(&keysym))
+            .map(|(i, _)| i as u8 + min_keycode)
+    };
+
+    let keycode = keycodes(keysym.raw())
+        .next()
         .ok_or_else(|| anyhow::anyhow!("Couldn't find keycode for {keysym:?}"))?;
 
-    conn.grab_key(
-        false,
-        screen.root,
-        modmask,
-        keycode,
-        GrabMode::ASYNC,
-        GrabMode::ASYNC,
-    )?;
+    let num_lock = x11_num_lock(
+        &conn.get_modifier_mapping()?.reply()?.keycodes,
+        &keycodes(KEY_Num_Lock).collect::<Vec<_>>(),
+    );
 
-    conn.flush()?;
+    for (i, mask) in x11_grab_masks(modmask, num_lock).into_iter().enumerate() {
+        let grab = conn.grab_key(
+            false,
+            screen.root,
+            mask,
+            keycode,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )?;
+
+        let Err(error) = grab.check() else {
+            continue;
+        };
+        let trigger = settings.preferred_trigger;
+        let reason = match &error {
+            ReplyError::X11Error(e) if e.error_kind == ErrorKind::Access => {
+                "another program already uses it".to_string()
+            }
+            error => error.to_string(),
+        };
+        if i == 0 {
+            anyhow::bail!("Could not grab shortcut {trigger}: {reason}");
+        }
+        warn!("Shortcut {trigger} will not work while {mask:?} is active: {reason}");
+    }
 
     loop {
         let event = conn.wait_for_event()?;
@@ -317,6 +379,8 @@ pub struct ShowOverlaySettings {
     pub margin: OverlayMargin,
     pub scale: Option<f32>,
     pub scale_margin: bool,
+    /// Set to cancel the overlay at any point. It is never cleared, so every
+    /// activation needs a new one.
     pub close_handle: Arc<AtomicBool>,
     pub method: OverlayMethod,
     pub save_path: Option<PathBuf>,
@@ -354,6 +418,10 @@ fn show_overlay(
         scale,
         limits,
     )?;
+    if settings.close_handle.load(Ordering::SeqCst) {
+        debug!("Cancelled before showing the overlay");
+        return Ok(());
+    }
     if let Some(path) = &settings.save_path {
         panel.save(path)?;
         return Ok(());
@@ -384,4 +452,54 @@ fn show_overlay(
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use x11rb::protocol::xproto::ModMask;
+
+    use super::*;
+
+    #[test]
+    fn x11_grabs_cover_every_lock_combination() {
+        let (caps, num, none) = (ModMask::LOCK, ModMask::M2, ModMask::from(0u8));
+        assert_eq!(
+            x11_grab_masks(none, Some(num)),
+            [none, caps, num, caps | num]
+        );
+        let ctrl = ModMask::CONTROL;
+        assert_eq!(
+            x11_grab_masks(ctrl, Some(num)),
+            [ctrl, ctrl | caps, ctrl | num, ctrl | caps | num]
+        );
+        assert_eq!(x11_grab_masks(none, None), [none, caps]);
+        assert_eq!(x11_grab_masks(none, Some(caps)), [none, caps]);
+    }
+
+    #[test]
+    fn x11_grabs_keep_explicitly_requested_modifiers() {
+        let (caps, num) = (ModMask::LOCK, ModMask::M2);
+        let (modifiers, _) = x11_shortcut_parser("Mod2+Home").unwrap();
+        assert_eq!(x11_grab_masks(modifiers, Some(num)), [num, num | caps]);
+        assert_eq!(
+            x11_grab_masks(caps | num, Some(num)),
+            [caps | num],
+            "never fires without them"
+        );
+    }
+
+    #[test]
+    fn x11_num_lock_is_looked_up() {
+        // Two keycodes for each modifier, 0 meaning unused.
+        let mut modifiers = [0u8; 16];
+        (modifiers[0], modifiers[1]) = (50, 62); // Shift
+        modifiers[2] = 66; // Lock
+        modifiers[8] = 77; // Mod2
+        assert_eq!(x11_num_lock(&modifiers, &[77]), Some(ModMask::M2));
+        modifiers.swap(8, 11); // Mod3, second entry
+        assert_eq!(x11_num_lock(&modifiers, &[90, 77]), Some(ModMask::M3));
+        assert_eq!(x11_num_lock(&modifiers, &[90]), None);
+        assert_eq!(x11_num_lock(&modifiers, &[]), None);
+        assert_eq!(x11_num_lock(&[], &[77]), None);
+    }
 }

@@ -7,6 +7,7 @@ Requires Pillow, an English Tesseract model and DejaVu Sans. No display or porta
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -272,9 +273,23 @@ def game(fixture):
     return 37
 
 
+def lost_session_game(fixture):
+    """The HUD's files vanish; the game must neither be killed nor notice."""
+    log_path = fixture / "lost session.log"
+    ee_log = Path(os.environ["STEAM_COMPAT_DATA_PATH"]) / "pfx/drive_c/users/steamuser/AppData/Local/Warframe/EE.log"
+    wait_for(lambda: f"Watching reward events in {ee_log}" in log_path.read_text(), "EE.log in the game's Steam library")
+    shutil.rmtree(os.environ["WFFP_SESSION"])
+    wait_for(lambda: "Reward HUD disabled, the game keeps running" in log_path.read_text(), "HUD shutdown")
+    time.sleep(0.5)
+    print("game survived", flush=True)
+    return 41
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--game":
         return game(Path(sys.argv[2]))
+    if len(sys.argv) > 1 and sys.argv[1] == "--lost-session-game":
+        return lost_session_game(Path(sys.argv[2]))
     from PIL import Image, ImageDraw, ImageFont
     root = Path(__file__).resolve().parent.parent
     cli = Path(sys.argv[1] if len(sys.argv) > 1 else root / "target/debug/wffp-cli").resolve()
@@ -306,7 +321,7 @@ def main():
         theme_image = theme_image.resize((1920, 1080), Image.Resampling.LANCZOS)
         (fixture / "theme-pixels.rgba").write_bytes(theme_image.tobytes())
         env = os.environ.copy()
-        for name in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]:
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "STEAM_COMPAT_DATA_PATH"]:
             env.pop(name, None)
         env["XDG_CONFIG_HOME"] = str(fixture / "config")
         env["XDG_CACHE_HOME"] = str(fixture / "cache")
@@ -317,7 +332,8 @@ def main():
         log_path = fixture / "hud log.txt"
         log_path.write_text("earlier run\n")
         launcher = str(root / "scripts/wffp-hud")
-        command = [launcher, "--verbose", "--log", "hud log.txt", "--game-shortcut", "none", "--test-shortcut-trigger", "Ctrl+F8", "--game-layer-dir", str(layer), "--game-font", str(font_path), "--overlay-theme", "legacy", "--prices", str(fixture / "prices.json"), "--filtered-items", str(fixture / "filtered.json"), "--", sys.executable, str(Path(__file__).resolve()), "--game", tmp, "two words", "-option", "literal*"]
+        data = ["--prices", str(fixture / "prices.json"), "--filtered-items", str(fixture / "filtered.json")]
+        command = [launcher, "--verbose", "--log", "hud log.txt", "--game-shortcut", "none", "--test-shortcut-trigger", "Ctrl+F8", "--game-layer-dir", str(layer), "--game-font", str(font_path), "--overlay-theme", "legacy", *data, "--", sys.executable, str(Path(__file__).resolve()), "--game", tmp, "two words", "-option", "literal*"]
         result = subprocess.run(command, env=env, cwd=tmp, capture_output=True, text=True, timeout=45)
         assert result.returncode == 37, (result.returncode, result.stdout, result.stderr)
         assert "game stdout is preserved" in result.stdout, result.stdout
@@ -338,6 +354,16 @@ def main():
         assert not (fixture / "data/applications").exists(), "game mode registered a desktop portal"
         assert "Automatic reward capture requested:" in logs, logs
         assert "Automatic reward capture cancelled by manual action" in logs, logs
+
+        # Neither a missing portal nor losing the session may end the game. The
+        # game can also be installed in a Steam library on another drive.
+        lost_log = fixture / "lost session.log"
+        command = [launcher, "--verbose", "--log", str(lost_log), "--game-shortcut", "portal", "--game-layer-dir", str(layer), "--game-font", str(font_path), *data, "--", sys.executable, str(Path(__file__).resolve()), "--lost-session-game", tmp]
+        no_portal = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(fixture / "no-bus"), "STEAM_COMPAT_DATA_PATH": str(fixture / "library/steamapps/compatdata/230410")}
+        result = subprocess.run(command, env=env | no_portal, cwd=tmp, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 41, (result.returncode, result.stdout, result.stderr, lost_log.read_text())
+        assert "game survived" in result.stdout, result.stdout
+        assert "Portal shortcuts are unavailable" in lost_log.read_text(), lost_log.read_text()
 
         # Logger setup must fail clearly before starting any game.
         result = subprocess.run([launcher, "--log", "missing/log.txt", "--", "not-a-game"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
