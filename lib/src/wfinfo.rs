@@ -434,6 +434,7 @@ impl WfInfo {
             .get("https://api.warframestat.us/wfinfo/prices")
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await
             .map_err(Into::into)
@@ -444,6 +445,7 @@ impl WfInfo {
             .get("https://api.warframestat.us/wfinfo/filtered_items")
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await
             .map_err(Into::into)

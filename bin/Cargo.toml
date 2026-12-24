@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 ab_glyph = "0.2"
+tempfile = "3"
 lib = { path = "../lib" }
 overlay = { path = "../overlay", features = ["serde"] }
 
@@ -18,6 +19,7 @@ notify = { workspace = true }
 shell-words = { workspace = true }
 
 anyhow = { workspace = true }
+tokio = { workspace = true }
 tokio-stream = { workspace = true }
 ashpd = { workspace = true }
 x11rb = { workspace = true }
@@ -29,3 +31,6 @@ anstyle = { workspace = true, optional = true }
 
 [features]
 clap = ["overlay/clap", "lib/clap", "dep:clap", "dep:anstyle"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

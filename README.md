@@ -36,8 +36,12 @@ Registration also works with `GTK_USE_PORTAL=1`.
 
 At launch, `wffp-hud` checks `prices.json` and `filtered_items.json` in
 `$XDG_CACHE_HOME/wffp` (normally `~/.cache/wffp`). Each file is downloaded
-if missing or at least 48 hours old. The game session keeps that snapshot
-until the next launch.
+if missing or at least 48 hours old. A corrupt cache triggers an immediate
+refresh. If initial downloads fail and no usable data is available, the game
+still launches with the reward HUD disabled, and WFFP sends a desktop
+notification via `notify-send` (libnotify). Usable stale data remains available
+while failed feeds are retried every five minutes during the game. The HUD
+recovers automatically when usable data is downloaded.
 
 New Prime parts can appear in prices before the equipment list catches up.
 The HUD shows their platinum price and marks unknown ducat and vault data

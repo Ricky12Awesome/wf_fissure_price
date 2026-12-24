@@ -459,6 +459,7 @@ fn render_test_hud(frame: &Frame, args: &Args, font: &FontArc) -> anyhow::Result
 }
 
 async fn start_portal(
+    items: bin::cache::GameItems,
     session: &Path,
     sequence: &Arc<AtomicU64>,
     args: &Args,
@@ -490,6 +491,9 @@ async fn start_portal(
             ),
         ];
         if let Err(e) = bin::portal_shortcuts(&settings, |activated| {
+            if items.borrow().is_none() {
+                return;
+            }
             let kind = if activated == test_id {
                 CaptureKind::ThemeTest
             } else {
@@ -523,9 +527,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     );
     let layer = find_layer(&args)?;
     let font = Arc::new(load_font(args.game_font.as_deref())?);
-    let items = Arc::new(
-        bin::cache::get_items(args.misc.prices.clone(), args.misc.filtered_items.clone()).await?,
-    );
+    let items = bin::cache::game_items(args.misc.prices.clone(), args.misc.filtered_items.clone());
     let dir = tempfile::Builder::new()
         .prefix("wffp-hud-")
         .tempdir_in(std::env::temp_dir())?;
@@ -540,7 +542,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
     let mut portal_started = false;
     if shortcut == "portal" {
-        start_portal(&session, &sequence, &args).await?;
+        start_portal(items.clone(), &session, &sequence, &args).await?;
         portal_started = true;
     }
     // Deliver log transitions promptly; the main loop owns the delayed capture,
@@ -600,9 +602,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let mut mission = MissionInventory::default();
     let mut selecting = false;
     let mut choice: Option<Choice> = None;
-    if args.now {
-        request_capture(&session, &sequence)?;
-    }
+    let mut capture_on_ready = args.now;
     let status = loop {
         tokio::select! {
             biased;
@@ -613,6 +613,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 break child.wait().await?;
             }
             Some(event) = auto_rx.recv() => {
+                if items.borrow().is_none() { continue; }
                 match event {
                     RewardEvent::Ready => {
                         selecting = true;
@@ -683,6 +684,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 }
             }
             _ = interval.tick() => {
+                let current_items = items.borrow().clone();
+                if capture_on_ready && current_items.is_some() {
+                    request_capture(&session, &sequence)?;
+                    capture_on_ready = false;
+                }
                 if let Some(tracked) = &mut choice {
                     if tracked.request == sequence.load(Ordering::SeqCst) {
                         tracked.sample(args.game_ui_scale);
@@ -697,18 +703,20 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                     let path = entry.path(); let name = entry.file_name(); let name = name.to_string_lossy();
                     if name.starts_with("layer-") { attached=true; }
                     if name.starts_with("wayland-") && args.game_shortcut == "auto" && !portal_started {
-                        start_portal(&session,&sequence,&args).await?;
+                        start_portal(items.clone(), &session,&sequence,&args).await?;
                         portal_started=true;
                     }
                     if (name.starts_with("toggle-") || name.starts_with("test-toggle-")) && !name.contains('.') {
                         let value = fs::read_to_string(&path)?;
                         if toggles.get(&path) != Some(&value) {
                             toggles.insert(path.clone(),value);
+                            if current_items.is_none() { continue; }
                             let kind = if name.starts_with("test-toggle-") { CaptureKind::ThemeTest } else { CaptureKind::Rewards };
                             toggle_kind(&session,&sequence,kind)?;
                         }
                     }
                     if let Some(pid) = name.strip_prefix("frame-").filter(|s| s.chars().all(|c| c.is_ascii_digit())) {
+                        let Some(items) = &current_items else { continue };
                         let modified=entry.metadata()?.modified()?;
                         if frames.get(&path) == Some(&modified) || !jobs.is_empty() { continue; }
                         frames.insert(path.clone(),modified);

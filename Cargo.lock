@@ -291,6 +291,8 @@ dependencies = [
  "serde",
  "serde_json",
  "shell-words",
+ "tempfile",
+ "tokio",
  "tokio-stream",
  "x11rb",
  "xkbcommon",
