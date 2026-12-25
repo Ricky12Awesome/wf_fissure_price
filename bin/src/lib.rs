@@ -232,12 +232,44 @@ pub async fn x11_shortcut(
         warn!("Shortcut {trigger} will not work while {mask:?} is active: {reason}");
     }
 
-    loop {
-        let event = conn.wait_for_event()?;
+    if let Err(error) = x11_detect_auto_repeat(&conn) {
+        warn!("Holding {} may trigger it repeatedly: {error}", settings.preferred_trigger);
+    }
 
-        if let x11rb::protocol::Event::KeyPress(_) = event {
+    let mut held = false;
+    loop {
+        if x11_pressed(&conn.wait_for_event()?, keycode, &mut held) {
             callback();
         }
+    }
+}
+
+/// Report a held key as repeated presses only. By default X11 also sends a release
+/// before each one, which looks the same as pressing the key again.
+fn x11_detect_auto_repeat(
+    conn: &x11rb::rust_connection::RustConnection,
+) -> Result<(), x11rb::errors::ReplyError> {
+    use x11rb::protocol::xkb::{BoolCtrl, ConnectionExt, ID, PerClientFlag};
+
+    let (flag, none) = (PerClientFlag::DETECTABLE_AUTO_REPEAT, BoolCtrl::default());
+    conn.xkb_use_extension(1, 0)?.reply()?;
+    conn.xkb_per_client_flags(ID::USE_CORE_KBD.into(), flag, flag, none, none, none)?
+        .reply()?;
+    Ok(())
+}
+
+/// Whether an event is a new press of the shortcut key. While it is held, X11 also
+/// delivers its repeats and every other key to the program that grabbed it.
+fn x11_pressed(event: &x11rb::protocol::Event, keycode: u8, held: &mut bool) -> bool {
+    use x11rb::protocol::Event;
+
+    match event {
+        Event::KeyPress(key) if key.detail == keycode => !std::mem::replace(held, true),
+        Event::KeyRelease(key) if key.detail == keycode => {
+            *held = false;
+            false
+        }
+        _ => false,
     }
 }
 
@@ -486,6 +518,34 @@ mod tests {
             [caps | num],
             "never fires without them"
         );
+    }
+
+    #[test]
+    fn x11_held_shortcut_fires_once() {
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::KeyPressEvent;
+
+        let event = |detail| KeyPressEvent {
+            detail,
+            ..Default::default()
+        };
+        let (press, release) = (
+            |key| Event::KeyPress(event(key)),
+            |key| Event::KeyRelease(event(key)),
+        );
+        let (home, other) = (110, 38);
+        let mut held = false;
+        let fired = [
+            press(home),
+            press(home),
+            press(other),
+            release(other),
+            press(home),
+            release(home),
+            press(home),
+        ]
+        .map(|event| x11_pressed(&event, home, &mut held));
+        assert_eq!(fired, [true, false, false, false, false, false, true]);
     }
 
     #[test]

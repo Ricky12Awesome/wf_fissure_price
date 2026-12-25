@@ -41,7 +41,7 @@ wayland-client = "0.31"
 wayland-egl = "0.32"
 
 # X11 Deps
-x11rb = "0.13.2"
+x11rb = { version = "0.13.2", features = ["xkb"] }
 xkbcommon = "0.9.0"
 #xcap = "0.7.1"
 
