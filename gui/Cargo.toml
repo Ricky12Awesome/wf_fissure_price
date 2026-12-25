@@ -1,0 +1,26 @@
+[package]
+name = "gui"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "wffp-gui"
+path = "src/main.rs"
+
+[features]
+# Lets scripts and agents operate the running app, see the README.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+lib = { path = "../lib" }
+bin = { path = "../bin", features = ["clap"] }
+
+anyhow = { workspace = true }
+clap = { workspace = true }
+env_logger = { workspace = true }
+gpui-kit = { workspace = true }
+image = { workspace = true }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }

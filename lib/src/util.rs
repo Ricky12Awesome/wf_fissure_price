@@ -1,3 +1,6 @@
+use std::io::{self, Write as _};
+use std::path::Path;
+
 use image::{DynamicImage, Rgb};
 
 pub const PIXEL_BASE_RESOLUTION: f32 = 1080.0;
@@ -14,6 +17,19 @@ pub const PIXEL_MARGIN_TOP: f32 = PIXEL_REWARD_Y + (PIXEL_REWARD_HEIGHT * 1.6666
 
 pub const FILTER_BACKGROUND: Rgb<u8> = Rgb([255; 3]);
 pub const FILTER_FOREGROUND: Rgb<u8> = Rgb([0; 3]);
+
+/// Never leaves a partly written file behind.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(contents)?;
+    file.persist(path)?;
+    Ok(())
+}
 
 pub fn get_scale(image: &DynamicImage) -> crate::Result<f32> {
     if image.width() >= image.height() {

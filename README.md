@@ -30,6 +30,87 @@ The `--shortcut-id` option identifies the shortcut action, independently of the
 application ID.
 Registration also works with `GTK_USE_PORTAL=1`.
 
+### Settings
+
+```sh
+cargo run --package gui --bin wffp-gui
+```
+
+`scripts/install-hud` also installs it as **WFFP Settings** in the application menu.
+
+The settings window edits `$XDG_CONFIG_HOME/wffp/config.toml` (normally
+`~/.config/wffp/config.toml`), which `wffp-cli` and `wffp-hud` read when they start.
+Changes are saved as you make them and apply the next time WFFP starts. Invalid
+values are explained and not saved. The file can also be edited by hand: comments
+and formatting are kept, and a file that can't be read is never overwritten.
+
+The previews are drawn by the same code as the real reward cards. **Card colors**
+only changes how the cards look, **Warframe theme** how rewards are recognized.
+**Automatic** shows the newer of these:
+
+- The theme set in Warframe, if you use WFHelper: it's in the same
+  `$XDG_CONFIG_HOME/WFHelper/api-helper/inventory.json` that the owned counts are from.
+  A theme you just changed shows up once WFHelper has updated that file.
+- The theme that was detected when rewards last appeared, or by the
+  [theme test](#in-game-hud-linux-vulkan--proton). WFFP keeps this in
+  `$XDG_STATE_HOME/wffp/last-seen.toml`, along with whether Warframe ran on X11 or
+  Wayland.
+
+Conquera, Deadlock, Legacy and Lunar Renewal all have white text. WFFP tells them apart
+by WFHelper's file. Without it, they are detected as Conquera, so choose yours instead.
+
+Click **Change** and press the new shortcut to replace one. If your desktop already
+uses it, or it's on the number pad, write it in the file instead. This only applies in
+X11 mode. In Wayland mode, WFFP uses the desktop's global shortcuts: Hyprland ignores
+the keys that WFFP asks for, and other desktops may as well. **Automatic** uses the mode
+that fits what Warframe runs on, so the window shows the shortcuts for both. On Hyprland,
+those for Wayland are the names to bind in its config:
+
+```lua
+hl.bind("Home", hl.dsp.global("io.github.Ricky12Awesome.WFFissurePrice:wf_fissure_price_activate"))
+```
+
+```ini
+# hyprland.conf
+bind = , Home, global, io.github.Ricky12Awesome.WFFissurePrice:wf_fissure_price_activate
+```
+
+Only the settings you want to change have to be in the file:
+
+```toml
+game_ui_scale = 0.8
+
+[shortcut]
+trigger = "Ctrl+Home"
+
+[overlay]
+anchor = "top-center"
+margin = [620, 0, 0, 0] # top, right, bottom, left
+theme = "dark-lotus"
+
+[geometry]
+method = "hyprland" # or [x, y, width, height], or a command that prints them
+
+[misc]
+detection_method = "auto" # or a theme, or "overlay" to use the one above
+```
+
+A few settings that are rarely needed are only in the file:
+
+| Setting | Purpose |
+| --- | --- |
+| `overlay.scale_margin` | `false` keeps margins at the same number of pixels in every resolution |
+| `overlay.method` | Backend of the desktop overlay |
+| `shortcut.id` | Name of the capture shortcut for the desktop portal |
+| `game_shortcut`, `shortcut.method` | Shortcut source of the in-game HUD and of desktop mode, if they have to differ |
+| `game_layer_dir` | Folder with `VkLayer_wffp.json` |
+| `misc.prices`, `misc.filtered_items` | Price data to use instead of downloading it |
+
+Names and values match the command-line options, and `--verbose` prints every
+setting in use in the same format. Options given on the command line override the
+file. `--config FILE` uses another file, and `--config /dev/null` ignores yours.
+Paths in it have to be absolute. An invalid config stops WFFP before the game starts.
+
 ### Pricing Data
 - https://api.warframestat.us/wfinfo/prices (platinum)
 - https://api.warframestat.us/wfinfo/filtered_items (ducats, vault status and
@@ -111,19 +192,20 @@ Currency and Forma icons come from WFHelper. See `assets/WFCD-LICENSE` and
 
 ### Project Structure
 
-* `./lib` is is the base and can be used in other projects
+* `./lib` is is the base and can be used in other projects, including the config
 * `./bin` is shared code between binaries
 * `./cli` is code for cli binary
-* `./gui` is code for gui binary (not yet implement)
+* `./gui` is code for gui binary, the settings window
 * `./overlay` is code for overlay stuff, this will probably be in its own crate for anyone to use
 
 ### In-game HUD (Linux Vulkan / Proton)
 
-Build and install the CLI, shell launcher and opt-in Vulkan layer:
+Build and install the CLI, shell launcher, settings window and opt-in Vulkan layer:
 
 ```sh
 scripts/install-hud                         # defaults to ~/.local
 scripts/install-hud --with-32               # also build a layer for 32-bit games
+scripts/install-hud --without-gui           # leave out the settings window
 # Or: scripts/install-hud --prefix /absolute/install/prefix
 ```
 
@@ -275,14 +357,17 @@ color-space labels take precedence over this setting.
 Theme detection compares the UI reference color's RGB proportions to tolerate
 brightness changes, retains hue cues for saturated text, and OCR calibrates the
 captured primary and header-accent colors. Themes with identical primary colors
-can still be ambiguous; use `--overlay-theme` or
+are told apart by the theme in WFHelper's inventory, if there is one; otherwise use
 `--detection-method` to select one explicitly.
+`--overlay-theme` sets the colors of the cards, and rewards are recognized by it as
+well unless `--detection-method` is `auto` or a theme.
 Protected, shared-present, unsupported-format or non-transferable swapchains are
 left untouched and reported in the terminal.
 
 Build dependencies: Rust, a C++17 compiler, CMake, Vulkan headers/loader,
 `glslangValidator`, libX11 and libxcb/xcb-xfixes development files, pkg-config,
-and the existing Tesseract/Leptonica and EGL dependencies. Install an English
+and the existing Tesseract/Leptonica and EGL dependencies. The settings window
+also needs the fontconfig and libxkbcommon-x11 development files. Install an English
 Tesseract model and DejaVu Sans, or set
 `--game-font /path/to/font.ttf`. `--with-32` additionally needs the multilib C++
 toolchain and 32-bit libX11, libxcb/xcb-xfixes and Vulkan libraries; the CLI remains
@@ -305,6 +390,24 @@ cmake --build target/layer
 env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir target/layer --output-on-failure
 cargo build --package cli --bin wffp-cli
 tests/test-game-service.py                  # additionally requires Python Pillow
+```
+
+The settings window is built with [GPUI](https://github.com/zed-industries/gpui)
+through [GPUI Kit](https://github.com/longbridge/gpui-kit). Its tests operate the real
+window in memory. To look at it without a display, render every page in light and
+dark to PNG files:
+
+```sh
+cargo run --package gui --example screenshot -- OUTPUT_DIR [CONFIG]
+```
+
+The `driver` feature lets a script or an agent operate the running app through
+[GPUI Kit's driver](https://gpui-kit.com/docs/driver). It needs a display or a
+virtual one, and can't take screenshots on Linux:
+
+```sh
+printf '%s\n' 'click label:"Position"' 'click label:"Bottom left"' |
+  GPUI_KIT_DRIVER=stdin cargo run --package gui --features driver -- --config /tmp/wffp.toml
 ```
 
 GitHub Actions runs these checks on pull requests and pushes to `main`, using Mesa

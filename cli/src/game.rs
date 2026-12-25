@@ -16,16 +16,17 @@ use std::time::{Duration, Instant};
 
 use ab_glyph::FontArc;
 use anyhow::{Context, bail, ensure};
-use bin::args::{ArgDetectionMethod, Args};
+use bin::args::Args;
 use bin::cache::GameItems;
-use bin::hud::{self, draw_text, load_font, text_width};
+use bin::hud::{self, draw_text, load_font, position, text_width};
 use bin::inventory::{Inventory, MissionInventory, Pickup};
-use bin::overlay::OverlayAnchor;
 use bin::watcher::RewardEvent;
 use choice::Choice;
 use debug::Recorder;
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
-use lib::theme::DEFAULT_THEMES;
+use lib::config::GameShortcut;
+use lib::last_seen::{GameDisplay, LastSeen};
+use lib::theme::DefaultThemes;
 use lib::wfinfo::Items;
 use log::{debug, error, info, warn};
 use screen::{Change, Screen, Title};
@@ -36,6 +37,8 @@ use tokio::task::{JoinError, JoinSet};
 struct Hud {
     bytes: Vec<u8>,
     slots: Vec<Option<Pickup>>,
+    /// What Warframe seems to use, whatever the settings say.
+    theme: Option<DefaultThemes>,
     /// How many reward names could be read, and how many could not.
     read: usize,
     missing: usize,
@@ -314,35 +317,6 @@ fn prepend_path(dir: &Path, name: &str) -> anyhow::Result<OsString> {
     }
     std::env::join_paths(paths).context("invalid Vulkan search path")
 }
-fn position(
-    anchor: OverlayAnchor,
-    frame: (u32, u32),
-    panel: (u32, u32),
-    margin: bin::overlay::OverlayMargin,
-) -> (u32, u32) {
-    let (fw, fh) = (frame.0 as i64, frame.1 as i64);
-    let (w, h) = (panel.0 as i64, panel.1 as i64);
-    let x = match anchor {
-        OverlayAnchor::TopLeft | OverlayAnchor::CenterLeft | OverlayAnchor::BottomLeft => {
-            i64::from(margin.left)
-        }
-        OverlayAnchor::TopRight | OverlayAnchor::CenterRight | OverlayAnchor::BottomRight => {
-            fw - w - i64::from(margin.right)
-        }
-        _ => (fw - w) / 2 + i64::from(margin.left) - i64::from(margin.right),
-    };
-    let y = if anchor.is_top() {
-        i64::from(margin.top)
-    } else if anchor.is_bottom() {
-        fh - h - i64::from(margin.bottom)
-    } else {
-        (fh - h) / 2 + i64::from(margin.top) - i64::from(margin.bottom)
-    };
-    (
-        x.clamp(0, (fw - w).max(0)) as u32,
-        y.clamp(0, (fh - h).max(0)) as u32,
-    )
-}
 fn render_hud(
     frame: Frame,
     args: &Args,
@@ -356,22 +330,19 @@ fn render_hud(
         960.0 * ui_scale <= fw as f32 && 460.0 * ui_scale <= fh as f32,
         "reward UI extends outside the captured frame at this UI scale"
     );
-    let theme = args
-        .overlay
-        .theme
-        .map(|t| t.into())
-        .or_else(|| DEFAULT_THEMES.detect_theme(&frame.image, ui_scale));
-    let detection = match &args.misc.detection_method {
-        ArgDetectionMethod::Overlay => theme,
-        ArgDetectionMethod::Default(t) => Some(&**t),
-        ArgDetectionMethod::Custom(t) => Some(t),
-    };
+    let themes = bin::themes(
+        args.overlay.theme,
+        &args.misc.detection_method,
+        &frame.image,
+        ui_scale,
+        inventory.and_then(|inventory| inventory.theme),
+    );
     let (rewards, detected_theme) =
-        lib::ocr::reward_image_to_slots_scaled(items, frame.image, detection, ui_scale)?;
+        lib::ocr::reward_image_to_slots_scaled(items, frame.image, themes.detection, ui_scale)?;
     if rewards.iter().all(Option::is_none) {
         return Ok(None);
     }
-    let theme = theme.unwrap_or(detected_theme);
+    let theme = themes.cards.unwrap_or(detected_theme);
     for item in rewards.iter().flatten() {
         info!("Detected reward: {}", item.name);
     }
@@ -385,6 +356,7 @@ fn render_hud(
     Ok(Some(Hud {
         bytes: encode_hud(panel, (fw, fh), args, scale),
         slots,
+        theme: themes.on_screen.and_then(DefaultThemes::from_theme),
         read,
         missing: rewards.len() - read,
     }))
@@ -407,15 +379,22 @@ fn encode_hud(panel: RgbaImage, frame: (u32, u32), args: &Args, scale: f32) -> V
     bytes
 }
 
-fn render_test_hud(frame: &Frame, args: &Args, font: &FontArc) -> anyhow::Result<Option<Vec<u8>>> {
+fn render_test_hud(frame: &Frame, args: &Args, font: &FontArc) -> anyhow::Result<Option<Hud>> {
     let ui_scale = lib::util::get_scale(&frame.image)? * args.game_ui_scale;
     let scale = args.overlay.scale.unwrap_or(ui_scale);
     ensure!(
         scale.is_finite() && scale > 0.0 && scale <= 12.0,
         "invalid HUD scale"
     );
+    let mut theme = None;
     let lines = match lib::ocr::detect_header_theme(&frame.image, ui_scale) {
         Ok(report) => {
+            theme = report
+                .theme
+                .as_deref()
+                .and_then(|name| DefaultThemes::ALL.into_iter().find(|t| t.name == name))
+                // Rewards have less to go by, so there the white ones look alike.
+                .filter(|theme| theme.primary.saturation > 0.0);
             let name = report
                 .theme
                 .as_deref()
@@ -483,7 +462,13 @@ fn render_test_hud(frame: &Frame, args: &Args, font: &FontArc) -> anyhow::Result
             },
         );
     }
-    Ok(Some(encode_hud(panel, (fw, fh), args, scale)))
+    Ok(Some(Hud {
+        bytes: encode_hud(panel, (fw, fh), args, scale),
+        slots: vec![],
+        theme,
+        read: 0,
+        missing: 0,
+    }))
 }
 
 /// Portal failures only cost the shortcut, never the game or automatic capture.
@@ -494,7 +479,7 @@ fn start_portal(args: &Args, shortcuts: UnboundedSender<CaptureKind>) {
         args.shortcut.id.clone(),
     );
     tokio::spawn(async move {
-        let test_id = format!("{id}_theme_test");
+        let test_id = bin::theme_test_id(&id);
         let settings = [
             (
                 bin::ShortcutSettings {
@@ -558,6 +543,8 @@ struct HudSession {
     start: Instant,
     attached: bool,
     warned: bool,
+    display: Option<GameDisplay>,
+    last_seen: Option<PathBuf>,
 }
 
 impl HudSession {
@@ -567,6 +554,7 @@ impl HudSession {
         items: GameItems,
         font: Arc<FontArc>,
         shortcuts: UnboundedSender<CaptureKind>,
+        last_seen: Option<PathBuf>,
     ) -> Self {
         Self {
             dir,
@@ -592,6 +580,8 @@ impl HudSession {
             start: Instant::now(),
             attached: false,
             warned: false,
+            display: None,
+            last_seen,
             args,
         }
     }
@@ -604,7 +594,7 @@ impl HudSession {
         mut shortcuts: UnboundedReceiver<CaptureKind>,
         mut stop: oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
-        if self.args.game_shortcut == "portal" {
+        if self.args.game_shortcut == GameShortcut::Portal {
             self.start_portal();
         }
         if let Err(e) = self.watch_title() {
@@ -859,6 +849,9 @@ impl HudSession {
             Ok(Some(hud)) if shown > 0 && hud.read <= shown => return Ok(()),
             Ok(None) | Err(_) if shown > 0 => return Ok(()),
             Ok(Some(hud)) => {
+                if let Some(theme) = hud.theme {
+                    bin::remember(self.last_seen.as_deref(), |seen| seen.saw_theme(theme));
+                }
                 // A manual capture can precede the buffered Ready line.
                 // Only a subsequent Ready/Selected cycle can credit it.
                 if hud.slots.iter().any(Option::is_some) {
@@ -904,13 +897,15 @@ impl HudSession {
             );
             self.warned = true;
         }
+        let (mut attached, mut wayland) = (false, false);
         for entry in fs::read_dir(&self.dir)?.flatten() {
             let (path, name) = (entry.path(), entry.file_name());
             let name = name.to_string_lossy();
             if name.starts_with("layer-") {
-                self.attached = true;
+                attached = true;
             } else if name.starts_with("wayland-") {
-                if self.args.game_shortcut == "auto" && !self.portal_started {
+                wayland = true;
+                if self.args.game_shortcut == GameShortcut::Auto && !self.portal_started {
                     self.start_portal();
                 }
             } else if name.contains('.') {
@@ -924,6 +919,17 @@ impl HudSession {
             } else if name.starts_with("title-") {
                 self.layer_title(path);
             }
+        }
+        self.attached |= attached;
+        // The layer announces Wayland first, and nothing at all for X11.
+        let display = match (wayland, attached) {
+            (true, _) => Some(GameDisplay::Wayland),
+            (false, true) => Some(GameDisplay::X11),
+            (false, false) => None,
+        };
+        if display.is_some() && display != self.display {
+            self.display = display;
+            bin::remember(self.last_seen.as_deref(), |seen| seen.display = display);
         }
         Ok(())
     }
@@ -1004,14 +1010,7 @@ impl HudSession {
                 CaptureKind::Rewards => items
                     .context("no price or item data")
                     .and_then(|items| render_hud(frame, &args, &items, &font, inventory.as_ref())),
-                CaptureKind::ThemeTest => render_test_hud(&frame, &args, &font).map(|result| {
-                    result.map(|bytes| Hud {
-                        bytes,
-                        slots: vec![],
-                        read: 0,
-                        missing: 0,
-                    })
-                }),
+                CaptureKind::ThemeTest => render_test_hud(&frame, &args, &font),
             };
             debug!(
                 "OCR/HUD timing: request={request}, {:.2} ms",
@@ -1044,11 +1043,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .prefix("wffp-hud-")
         .tempdir_in(std::env::temp_dir())?;
     let session = dir.path().to_owned();
-    let shortcut = match args.game_shortcut.as_str() {
+    let shortcut = match args.game_shortcut {
         // The layer observes the game's display environment, which can differ
         // from this launcher under gamescope/Proton. A native Wayland surface
         // asks for the portal later, after it actually exists.
-        "auto" => "x11",
+        GameShortcut::Auto => GameShortcut::X11,
         method => method,
     };
     // Deliver log transitions promptly; the HUD session owns the delayed capture,
@@ -1070,6 +1069,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     } else {
         format!("VK_LAYER_WFFP_hud:{existing}")
     };
+    // Hand-written shortcuts can have a spelling that the layer doesn't know.
+    let hotkey = |shortcut: &str| {
+        bin::normalize_shortcut(shortcut).unwrap_or_else(|err| {
+            warn!("Shortcut {shortcut} may not work: {err:#}");
+            shortcut.into()
+        })
+    };
     // Not killed on drop: only the player may end the game, not a failure here.
     let mut child = tokio::process::Command::new(&args.command[0]);
     if let Some(path) = &args.log {
@@ -1081,10 +1087,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .args(&args.command[1..])
         .env("WFFP_HUD", "1")
         .env("WFFP_SESSION", &session)
-        .env("WFFP_GAME_SHORTCUT", shortcut)
-        .env("WFFP_HOTKEY", &args.shortcut.trigger)
-        .env("WFFP_TEST_HOTKEY", &args.test_shortcut_trigger)
-        .env("WFFP_GAME_COLOR_SPACE", &args.game_color_space)
+        .env("WFFP_GAME_SHORTCUT", shortcut.as_str())
+        .env("WFFP_HOTKEY", hotkey(&args.shortcut.trigger))
+        .env("WFFP_TEST_HOTKEY", hotkey(&args.test_shortcut_trigger))
+        .env("WFFP_GAME_COLOR_SPACE", args.game_color_space.as_str())
         .env("WFFP_GAME_UI_SCALE", args.game_ui_scale.to_string())
         .env("VK_INSTANCE_LAYERS", layers)
         .env("VK_LAYER_PATH", prepend_path(&layer, "VK_LAYER_PATH")?)
@@ -1101,7 +1107,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     // panics are reported while the game keeps running.
     let (shortcut_tx, shortcut_rx) = unbounded_channel();
     let (stop, stopped) = oneshot::channel();
-    let hud = HudSession::new(session.clone(), Arc::new(args), items, font, shortcut_tx);
+    let hud = HudSession::new(
+        session.clone(),
+        Arc::new(args),
+        items,
+        font,
+        shortcut_tx,
+        LastSeen::default_path(),
+    );
     let hud = tokio::spawn(async move {
         let result = tokio::spawn(hud.run(event_rx, shortcut_rx, stopped)).await;
         clear_huds(&session);
@@ -1175,6 +1188,7 @@ mod tests {
             tokio::sync::watch::channel(items.map(Arc::new)).1,
             Arc::new(font),
             unbounded_channel().0,
+            None,
         )
     }
 
@@ -1182,6 +1196,7 @@ mod tests {
         let hud = Hud {
             bytes: b"finished".to_vec(),
             slots: vec![],
+            theme: Some(DefaultThemes::Equinox),
             read: 4,
             missing: 0,
         };
@@ -1301,6 +1316,31 @@ mod tests {
         let result = Title::read(b"not a sample", 1.0).map(|_| unreachable!());
         assert!(session.finish_title(Ok(result)).is_err());
         assert!(!dir.path().join("watch").exists());
+    }
+
+    #[test]
+    fn remembers_the_games_theme_and_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("last-seen.toml");
+        let mut session = test_session(dir.path(), Some(Items::default()));
+        session.last_seen = Some(path.clone());
+        session.portal_started = true; // Not for real.
+        session.poll().unwrap();
+        assert!(!path.exists(), "the game hasn't shown anything yet");
+
+        fs::write(dir.path().join("layer-1"), "1").unwrap();
+        session.poll().unwrap();
+        assert_eq!(LastSeen::read(&path).display, Some(GameDisplay::X11));
+        fs::write(dir.path().join("wayland-2"), "1").unwrap();
+        session.poll().unwrap();
+        assert_eq!(LastSeen::read(&path).display, Some(GameDisplay::Wayland));
+
+        session.toggle(CaptureKind::Rewards).unwrap();
+        session.finish_ocr(ocr_result(session.sequence)).unwrap();
+        let seen = LastSeen::read(&path);
+        assert_eq!(seen.theme, Some(DefaultThemes::Equinox));
+        assert_eq!(seen.display, Some(GameDisplay::Wayland));
     }
 
     #[test]
@@ -1457,6 +1497,8 @@ mod tests {
         let scale = lib::util::get_scale(&image).unwrap();
         let frame = decode_frame(&region_message(&image, 1, false, scale)).unwrap();
         let hud = render_test_hud(&frame, &args, &font).unwrap().unwrap();
+        assert_eq!(hud.theme, Some(DefaultThemes::Equinox));
+        let hud = hud.bytes;
         let (width, height) = (u32_at(&hud, 12), u32_at(&hud, 16));
         assert_eq!(&hud[..4], b"WFH1");
         assert_eq!(hud.len(), 28 + width as usize * height as usize * 4);
@@ -1480,6 +1522,8 @@ mod tests {
         let scale = lib::util::get_scale(&image).unwrap();
         let frame = decode_frame(&region_message(&image, 1, false, scale)).unwrap();
         let hud = render_test_hud(&frame, &args, &font).unwrap().unwrap();
+        assert_eq!(hud.theme, None);
+        let hud = hud.bytes;
         let (width, height) = (u32_at(&hud, 12), u32_at(&hud, 16));
         let mut panel: DynamicImage = RgbaImage::from_raw(width, height, hud[28..].to_vec())
             .unwrap()
@@ -1616,22 +1660,6 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(decode_frame(&trailing).is_err());
-    }
-    #[test]
-    fn margins_are_physical_and_clamped_to_game_frame() {
-        let margin = bin::overlay::OverlayMargin::new(20, 10, 5, 30);
-        assert_eq!(
-            position(OverlayAnchor::TopCenter, (3840, 2160), (1920, 240), margin),
-            (980, 20)
-        );
-        assert_eq!(
-            position(OverlayAnchor::BottomRight, (1920, 1080), (960, 120), margin),
-            (950, 955)
-        );
-        assert_eq!(
-            position(OverlayAnchor::TopLeft, (100, 100), (100, 100), margin),
-            (0, 0)
-        );
     }
     #[test]
     fn toggle_cancels_ocr_before_a_hud_exists() {

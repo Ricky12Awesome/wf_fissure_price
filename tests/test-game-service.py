@@ -442,6 +442,7 @@ def main():
         env["XDG_CONFIG_HOME"] = str(fixture / "config")
         env["XDG_CACHE_HOME"] = str(fixture / "cache")
         env["XDG_DATA_HOME"] = str(fixture / "data")
+        env["XDG_STATE_HOME"] = str(fixture / "state")
         env["WFFP_CLI"] = str(cli)
         env.pop("RUST_LOG", None)
         env["RUST_LOG_STYLE"] = "always"  # A log file should still be plain text.
@@ -469,6 +470,8 @@ def main():
         assert not session.exists(), "session not cleaned up"
         assert not (fixture / "data/applications").exists(), "game mode registered a desktop portal"
         assert "Automatic reward capture requested:" in logs, logs
+        last_seen = (fixture / "state/wffp/last-seen.toml").read_text()
+        assert 'display = "x11"' in last_seen and "theme = " in last_seen, last_seen
         assert "Automatic reward capture cancelled by manual action" in logs, logs
         assert "Reward screen recognized by its title" in logs, logs
         assert "title was not recognized" in logs, logs

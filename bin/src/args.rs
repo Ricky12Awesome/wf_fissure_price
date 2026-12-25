@@ -1,90 +1,12 @@
 use std::path::PathBuf;
 
-use lib::theme::{DefaultThemes, Theme};
-use overlay::backend::OverlayMethod;
+use lib::config::{
+    self, Config, ConfigError, DetectionMethod, GameColorSpace, GameShortcut, Geometry,
+    GeometryMethod, OverlayMethod, ShortcutMethod, UI_SCALE_RANGE,
+};
+use lib::theme::DefaultThemes;
 use overlay::{OverlayAnchor, OverlayMargin};
 use serde::{Deserialize, Serialize};
-
-use crate::geometry::{Geometry, GeometryMethod};
-
-#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
-#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
-pub enum ArgShortcutMethod {
-    #[default]
-    Portal,
-    X11,
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
-pub enum ArgOverlayMethod {
-    /// In-process Vulkan overlay, launched with wffp-hud COMMAND
-    Game,
-    Wayland,
-    X11,
-    #[default]
-    Auto,
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-pub enum ArgDetectionMethod {
-    // Auto,
-    #[default]
-    Overlay,
-    #[serde(untagged)]
-    Default(DefaultThemes),
-    #[serde(untagged)]
-    Custom(Theme),
-}
-
-#[cfg(feature = "clap")]
-impl clap::ValueEnum for ArgDetectionMethod {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[
-            // Self::Auto,
-            Self::Overlay,
-            Self::Default(DefaultThemes::Baruuk),
-            Self::Default(DefaultThemes::Conquera),
-            Self::Default(DefaultThemes::Corpus),
-            Self::Default(DefaultThemes::DarkLotus),
-            Self::Default(DefaultThemes::Deadlock),
-            Self::Default(DefaultThemes::Equinox),
-            Self::Default(DefaultThemes::Fortuna),
-            Self::Default(DefaultThemes::Grineer),
-            Self::Default(DefaultThemes::HighContrast),
-            Self::Default(DefaultThemes::Legacy),
-            Self::Default(DefaultThemes::Lotus),
-            Self::Default(DefaultThemes::LunarRenewal),
-            Self::Default(DefaultThemes::Nidus),
-            Self::Default(DefaultThemes::Orokin),
-            Self::Default(DefaultThemes::Pom2),
-            Self::Default(DefaultThemes::Stalker),
-            Self::Default(DefaultThemes::Tenno),
-            Self::Default(DefaultThemes::Vitruvian),
-            Self::Default(DefaultThemes::ZephyrHarrier),
-        ]
-    }
-
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        match self {
-            // ArgDetectionMethod::Auto => Some(clap::builder::PossibleValue::new("auto")),
-            ArgDetectionMethod::Overlay => Some(clap::builder::PossibleValue::new("overlay")),
-            ArgDetectionMethod::Default(theme) => theme.to_possible_value(),
-            _ => None,
-        }
-    }
-}
-
-impl From<ArgOverlayMethod> for OverlayMethod {
-    fn from(value: ArgOverlayMethod) -> Self {
-        match value {
-            ArgOverlayMethod::Game => OverlayMethod::Game,
-            ArgOverlayMethod::Wayland => OverlayMethod::Wayland,
-            ArgOverlayMethod::X11 => OverlayMethod::X11,
-            ArgOverlayMethod::Auto => OverlayMethod::Auto,
-        }
-    }
-}
 
 #[cfg(feature = "clap")]
 pub const STYLE: clap::builder::Styles = clap::builder::Styles::styled()
@@ -167,7 +89,7 @@ pub struct ArgShortcut {
     /// portal uses global shortcuts protocol
     ///
     /// x11 works in xwayland mode (does not work in gamescope)
-    pub method: ArgShortcutMethod,
+    pub method: ShortcutMethod,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -188,7 +110,7 @@ pub struct ArgOverlay {
     /// Overlay method to use, auto depends on XDG_SESSION_TYPE
     ///
     /// game hooks Vulkan (including DXVK/VKD3D); wayland uses a separate surface
-    pub method: ArgOverlayMethod,
+    pub method: OverlayMethod,
 
     // #[cfg_attr(feature = "clap", clap(skip))]
     // pub method: Option<OverlayMethod>,
@@ -330,11 +252,12 @@ pub struct ArgGeometry {
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
 pub struct ArgMisc {
     #[cfg_attr(feature = "clap", clap(long, short = 'd', default_value = "overlay"))]
-    /// auto: use colors found in the image,
-    /// should be used in HDR mode since HDR messes with colors
+    /// Warframe theme, whose colors the reward names are recognized by
     ///
-    /// overlay: use --overlay-theme
-    pub detection_method: ArgDetectionMethod,
+    /// auto: the theme seen on screen
+    ///
+    /// overlay: --overlay-theme if set, otherwise like auto
+    pub detection_method: DetectionMethod,
 
     #[cfg_attr(feature = "clap", clap(long, short = 'p'))]
     /// Path to prices file
@@ -357,6 +280,13 @@ pub struct ArgMisc {
 #[cfg_attr(feature = "clap", command(group(clap::ArgGroup::new("shortcut_group").multiple(true))))]
 #[cfg_attr(feature = "clap", command(group(clap::ArgGroup::new("geometry_group").multiple(true))))]
 pub struct Args {
+    #[cfg_attr(feature = "clap", clap(long, value_name = "FILE"))]
+    #[serde(skip)]
+    /// Settings file, whose values these options override
+    ///
+    /// [default: $XDG_CONFIG_HOME/wffp/config.toml]
+    pub config: Option<PathBuf>,
+
     #[cfg_attr(feature = "clap", clap(long, short = 'v'))]
     #[serde(skip)]
     /// Enable verbose logging
@@ -380,23 +310,16 @@ pub struct Args {
     /// Warframe UI scale multiplier, independent of render resolution and desktop scaling
     pub game_ui_scale: f32,
 
-    #[cfg_attr(feature = "clap", clap(long, default_value = "auto", value_parser = ["auto", "x11", "portal", "none"]))]
+    #[cfg_attr(feature = "clap", clap(long, default_value = "auto"))]
     /// In-game shortcut source: X11/Xwayland key polling or native Wayland portal
-    pub game_shortcut: String,
+    pub game_shortcut: GameShortcut,
 
-    #[cfg_attr(
-        feature = "clap",
-        clap(
-            long,
-            default_value = "auto",
-            value_parser = ["auto", "srgb", "hdr10", "scrgb"]
-        )
-    )]
+    #[cfg_attr(feature = "clap", clap(long, default_value = "auto"))]
     /// Encoding of pass-through Vulkan swapchains
     ///
     /// Auto infers common Wine/Wayland formats. An explicit value overrides that
     /// inference for PASS_THROUGH_EXT without changing labelled swapchains.
-    pub game_color_space: String,
+    pub game_color_space: GameColorSpace,
 
     #[cfg_attr(feature = "clap", clap(long, default_value = "F8"))]
     /// Shortcut to toggle the theme/header OCR test overlay in game mode
@@ -466,7 +389,11 @@ impl Args {
     }
 
     pub fn parse() -> Self {
-        let mut slf = <Self as clap::Parser>::parse();
+        use clap::{CommandFactory, FromArgMatches};
+
+        let matches = Self::command().get_matches();
+        let mut slf = Self::from_arg_matches(&matches)
+            .unwrap_or_else(|err| err.format(&mut Self::command()).exit());
 
         let style = STYLE.get_error();
         let e = style.render();
@@ -494,8 +421,10 @@ impl Args {
             );
         }
 
-        slf.geometry.method = slf.get_geometry_method();
-        slf.overlay.margin = slf.get_overlay_margin();
+        match slf.read_config() {
+            Ok(config) => slf.apply_config(&matches, config),
+            Err(err) => Self::error(clap::error::ErrorKind::InvalidValue, err),
+        }
 
         if let Some(dir) = &slf.debug_dir {
             if let Err(error) = std::fs::create_dir_all(dir) {
@@ -512,6 +441,158 @@ impl Args {
         }
 
         slf
+    }
+
+    fn read_config(&self) -> Result<Config, ConfigError> {
+        match &self.config {
+            Some(path) => Config::read(path),
+            None => match Config::default_path() {
+                Ok(path) => Config::read_or_default(&path),
+                Err(_) => Ok(Config::default()),
+            },
+        }
+    }
+
+    /// Use the config for every option that isn't on the command line.
+    fn apply_config(&mut self, matches: &clap::ArgMatches, config: Config) {
+        self.geometry.method = self.get_geometry_method();
+        self.overlay.margin = self.get_overlay_margin();
+
+        let given = |ids: &[&str]| {
+            ids.iter()
+                .any(|id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+        };
+        fn fill<T>(target: &mut T, given: bool, value: T) {
+            if !given {
+                *target = value;
+            }
+        }
+
+        // Destructured so that a new setting can't be forgotten here.
+        let Config {
+            game_ui_scale,
+            game_shortcut,
+            game_color_space,
+            test_shortcut_trigger,
+            game_layer_dir,
+            game_font,
+            ee_log,
+            shortcut,
+            overlay,
+            geometry,
+            misc,
+        } = config;
+        fill(
+            &mut self.game_ui_scale,
+            given(&["game_ui_scale"]),
+            game_ui_scale,
+        );
+        fill(
+            &mut self.game_shortcut,
+            given(&["game_shortcut"]),
+            game_shortcut,
+        );
+        fill(
+            &mut self.game_color_space,
+            given(&["game_color_space"]),
+            game_color_space,
+        );
+        fill(
+            &mut self.test_shortcut_trigger,
+            given(&["test_shortcut_trigger"]),
+            test_shortcut_trigger,
+        );
+        fill(
+            &mut self.game_layer_dir,
+            given(&["game_layer_dir"]),
+            game_layer_dir,
+        );
+        fill(&mut self.game_font, given(&["game_font"]), game_font);
+        fill(&mut self.ee_log, given(&["ee_log"]), ee_log);
+
+        let config::ShortcutConfig {
+            trigger,
+            id,
+            method,
+        } = shortcut;
+        fill(&mut self.shortcut.trigger, given(&["trigger"]), trigger);
+        fill(&mut self.shortcut.id, given(&["id"]), id);
+        fill(&mut self.shortcut.method, given(&["method"]), method);
+
+        let config::OverlayConfig {
+            method,
+            anchor,
+            margin,
+            scale_margin,
+            scale,
+            theme,
+        } = overlay;
+        fill(&mut self.overlay.method, given(&["OVERLAY_METHOD"]), method);
+        fill(
+            &mut self.overlay.anchor,
+            given(&["anchor"]),
+            overlay_anchor(anchor),
+        );
+        fill(
+            &mut self.overlay.margin,
+            given(&["margin_arg"]),
+            margin.into(),
+        );
+        fill(
+            &mut self.overlay.scale_margin,
+            given(&["scale_margin"]),
+            scale_margin,
+        );
+        fill(&mut self.overlay.scale, given(&["scale"]), scale);
+        fill(&mut self.overlay.theme, given(&["theme"]), theme);
+
+        let config::GeometryConfig { method } = geometry;
+        fill(
+            &mut self.geometry.method,
+            given(&["GEOMETRY_METHOD", "geometry_command", "geometry"]),
+            method,
+        );
+
+        let config::MiscConfig {
+            detection_method,
+            prices,
+            filtered_items,
+        } = misc;
+        fill(
+            &mut self.misc.detection_method,
+            given(&["detection_method"]),
+            detection_method,
+        );
+        fill(&mut self.misc.prices, given(&["prices"]), prices);
+        fill(
+            &mut self.misc.filtered_items,
+            given(&["filtered_items"]),
+            filtered_items,
+        );
+    }
+}
+
+pub fn overlay_anchor(anchor: config::OverlayAnchor) -> OverlayAnchor {
+    match anchor {
+        config::OverlayAnchor::TopLeft => OverlayAnchor::TopLeft,
+        config::OverlayAnchor::TopCenter => OverlayAnchor::TopCenter,
+        config::OverlayAnchor::TopRight => OverlayAnchor::TopRight,
+        config::OverlayAnchor::CenterLeft => OverlayAnchor::CenterLeft,
+        config::OverlayAnchor::Center => OverlayAnchor::Center,
+        config::OverlayAnchor::CenterRight => OverlayAnchor::CenterRight,
+        config::OverlayAnchor::BottomLeft => OverlayAnchor::BottomLeft,
+        config::OverlayAnchor::BottomCenter => OverlayAnchor::BottomCenter,
+        config::OverlayAnchor::BottomRight => OverlayAnchor::BottomRight,
+    }
+}
+
+/// The overlay crate's counterpart, which this crate can't implement `From` for.
+pub fn backend_method(method: OverlayMethod) -> overlay::backend::OverlayMethod {
+    match method {
+        OverlayMethod::Game => overlay::backend::OverlayMethod::Game,
+        OverlayMethod::Wayland => overlay::backend::OverlayMethod::Wayland,
+        OverlayMethod::X11 => overlay::backend::OverlayMethod::X11,
+        OverlayMethod::Auto => overlay::backend::OverlayMethod::Auto,
     }
 }
 
@@ -542,7 +623,7 @@ impl Args {
 #[cfg(feature = "clap")]
 fn parse_ui_scale(value: &str) -> Result<f32, String> {
     let scale: f32 = value.parse().map_err(|_| "expected a scale number")?;
-    if scale.is_finite() && (0.5..=3.0).contains(&scale) {
+    if UI_SCALE_RANGE.contains(&scale) {
         Ok(scale)
     } else {
         Err("UI scale must be between 0.5 and 3.0".into())
@@ -551,8 +632,147 @@ fn parse_ui_scale(value: &str) -> Result<f32, String> {
 
 #[cfg(all(test, feature = "clap"))]
 mod tests {
+    use clap::{CommandFactory, FromArgMatches, Parser};
+
     use super::*;
-    use clap::Parser;
+
+    const CUSTOM_CONFIG: &str = r##"
+        game_ui_scale = 0.8
+        game_shortcut = "none"
+        game_color_space = "hdr10"
+        test_shortcut_trigger = "Ctrl+F8"
+        game_layer_dir = "/config/layer"
+        game_font = "/config/font.ttf"
+        ee_log = "/config/EE.log"
+
+        [shortcut]
+        trigger = "Ctrl+Home"
+        id = "custom"
+        method = "x11"
+
+        [overlay]
+        method = "wayland"
+        anchor = "bottom-right"
+        margin = [1, -2, 3, 4]
+        scale_margin = false
+        scale = 1.25
+        theme = "dark-lotus"
+
+        [geometry]
+        method = "area --focused"
+
+        [misc]
+        detection_method = "legacy"
+        prices = "/config/prices.json"
+        filtered_items = "/config/items.json"
+    "##;
+
+    fn parse_with(config: &str, argv: &[&str]) -> Args {
+        let matches = Args::command()
+            .try_get_matches_from([&["wffp-cli"], argv].concat())
+            .unwrap();
+        let mut args = Args::from_arg_matches(&matches).unwrap();
+        args.apply_config(&matches, toml::from_str(config).unwrap());
+        args
+    }
+
+    /// The settings in use, which also shows that `--verbose` prints a valid config.
+    fn effective(args: &Args) -> Config {
+        toml::from_str(&toml::to_string(args).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn options_and_config_have_the_same_defaults() {
+        let matches = Args::command().get_matches_from(["wffp-cli"]);
+        let mut args = Args::from_arg_matches(&matches).unwrap();
+        args.overlay.margin = args.get_overlay_margin();
+        assert_eq!(effective(&args), Config::default());
+    }
+
+    #[test]
+    fn every_setting_in_the_config_is_used() {
+        let expected: Config = toml::from_str(CUSTOM_CONFIG).unwrap();
+        assert_eq!(effective(&parse_with(CUSTOM_CONFIG, &[])), expected);
+    }
+
+    #[test]
+    fn options_override_the_config_even_with_default_values() {
+        let args = parse_with(
+            CUSTOM_CONFIG,
+            &[
+                "--game-ui-scale=1",
+                "--game-shortcut=auto",
+                "--game-color-space=auto",
+                "--test-shortcut-trigger=F8",
+                "--game-layer-dir=layer",
+                "--game-font=font.ttf",
+                "--ee-log=EE.log",
+                "--shortcut-trigger=Home",
+                "--shortcut-id=wf_fissure_price_activate",
+                "--shortcut-method=portal",
+                "--overlay-method=auto",
+                "--overlay-anchor=top-center",
+                "--overlay-margin=620,0,0,0",
+                "--overlay-scale-margin",
+                "--overlay-scale=2",
+                "--overlay-theme=lotus",
+                "--geometry-method=auto",
+                "--detection-method=overlay",
+                "--prices=prices.json",
+                "--filtered-items=items.json",
+            ],
+        );
+        let mut expected = Config {
+            game_layer_dir: Some("layer".into()),
+            game_font: Some("font.ttf".into()),
+            ee_log: Some("EE.log".into()),
+            ..Config::default()
+        };
+        expected.overlay.scale = Some(2.0);
+        expected.overlay.theme = Some(DefaultThemes::Lotus);
+        expected.misc.prices = Some("prices.json".into());
+        expected.misc.filtered_items = Some("items.json".into());
+        assert_eq!(effective(&args), expected);
+    }
+
+    #[test]
+    fn every_kind_of_geometry_option_overrides_the_config() {
+        for (option, expected) in [
+            ("--geometry-method=hyprland", GeometryMethod::Hyprland),
+            (
+                "--geometry-command=slurp",
+                GeometryMethod::Command("slurp".into()),
+            ),
+            (
+                "--geometry=1,2,3,4",
+                GeometryMethod::Static([1, 2, 3, 4].into()),
+            ),
+        ] {
+            assert_eq!(
+                parse_with(CUSTOM_CONFIG, &[option]).geometry.method,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn config_options_after_the_game_command_belong_to_the_game() {
+        let args = parse_with(
+            CUSTOM_CONFIG,
+            &["--config", "/a.toml", "game", "--config", "b"],
+        );
+        assert_eq!(args.config, Some("/a.toml".into()));
+        assert_eq!(args.command, ["game", "--config", "b"]);
+    }
+
+    #[test]
+    fn a_config_given_explicitly_has_to_exist() {
+        let args = parse_with("", &["--config", "/nonexistent/wffp.toml"]);
+        assert!(args.read_config().is_err());
+        // Documented way to ignore the user's config.
+        let args = parse_with("", &["--config", "/dev/null"]);
+        assert_eq!(args.read_config().unwrap(), Config::default());
+    }
 
     #[test]
     fn test_shortcut_is_configurable_before_the_game_command() {
@@ -594,12 +814,12 @@ mod tests {
     fn game_color_space_accepts_supported_encodings_and_defaults_to_auto() {
         assert_eq!(
             Args::try_parse_from(["wffp-cli"]).unwrap().game_color_space,
-            "auto"
+            GameColorSpace::Auto
         );
 
         for encoding in ["auto", "srgb", "hdr10", "scrgb"] {
             let args = Args::try_parse_from(["wffp-cli", "--game-color-space", encoding]).unwrap();
-            assert_eq!(args.game_color_space, encoding);
+            assert_eq!(args.game_color_space.as_str(), encoding);
         }
     }
 
@@ -620,7 +840,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(args.game_color_space, "hdr10");
+        assert_eq!(args.game_color_space, GameColorSpace::Hdr10);
         assert_eq!(
             args.command,
             ["game", "--game-color-space", "srgb"].map(std::ffi::OsString::from)
@@ -653,8 +873,8 @@ mod tests {
             }
             argv.extend(game_args);
             let args = Args::try_parse_from(argv).unwrap();
-            assert!(matches!(args.overlay.method, ArgOverlayMethod::Game));
-            assert_eq!(args.game_shortcut, "portal");
+            assert!(matches!(args.overlay.method, OverlayMethod::Game));
+            assert_eq!(args.game_shortcut, GameShortcut::Portal);
             assert_eq!(args.game_ui_scale, 0.8);
             assert_eq!(args.command, game_args.map(std::ffi::OsString::from));
         }

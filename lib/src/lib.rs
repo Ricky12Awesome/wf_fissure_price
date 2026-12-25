@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+pub mod config;
+pub mod last_seen;
 pub mod ocr;
 pub mod theme;
 pub mod util;

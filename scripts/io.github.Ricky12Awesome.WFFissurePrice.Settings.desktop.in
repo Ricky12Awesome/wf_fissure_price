@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=WFFP Settings
+Comment=Set up the Warframe fissure reward prices
+Exec="@EXEC@"
+Icon=preferences-system
+Terminal=false
+Categories=Game;
+Keywords=Warframe;relic;overlay;HUD;
