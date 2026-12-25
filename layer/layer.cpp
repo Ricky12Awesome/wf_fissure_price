@@ -1,3 +1,5 @@
+// 32-bit games: without this, stat fails for files with large inode numbers.
+#define _FILE_OFFSET_BITS 64
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include "pixels.hpp"
 #include "cursor.hpp"
@@ -43,7 +45,8 @@ struct Instance {
                 X(MapMemory) X(UnmapMemory) X(CreateCommandPool) X(DestroyCommandPool)             \
                     X(AllocateCommandBuffers) X(ResetCommandPool) X(BeginCommandBuffer)            \
                         X(EndCommandBuffer) X(CreateFence) X(DestroyFence) X(ResetFences)          \
-                            X(WaitForFences) X(CreateSemaphore) X(DestroySemaphore) X(QueueSubmit) \
+                            X(WaitForFences) X(GetFenceStatus) X(CreateSemaphore)                  \
+                                X(DestroySemaphore) X(QueueSubmit)                                 \
                                 X(DeviceWaitIdle) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer)    \
                                     X(CmdCopyBufferToImage) X(CreateDescriptorSetLayout)           \
                                         X(DestroyDescriptorSetLayout) X(CreatePipelineLayout)      \
@@ -128,6 +131,238 @@ struct Device {
 #undef LOAD
     }
 };
+// A buffer with the commands and fence of one GPU operation at a time. It is reused
+// between frames: only starting the next operation waits for the previous one.
+struct Transfer {
+    Device &d;
+    uint32_t family = UINT32_MAX;
+    size_t capacity = 0;
+    bool pending = false;
+    VkCommandPool pool{};
+    VkCommandBuffer cmd{};
+    VkFence fence{};
+    VkBuffer buffer{};
+    VkDeviceMemory memory{};
+    uint8_t *mapped = nullptr;
+    explicit Transfer(Device &device) : d(device) {}
+    Transfer(const Transfer &) = delete;
+    Transfer &operator=(const Transfer &) = delete;
+    ~Transfer() { destroy(); }
+    void destroy() {
+        if (pending)
+            d.WaitForFences(d.handle, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (mapped)
+            d.UnmapMemory(d.handle, memory);
+        if (buffer)
+            d.DestroyBuffer(d.handle, buffer, nullptr);
+        if (memory)
+            d.FreeMemory(d.handle, memory, nullptr);
+        if (fence)
+            d.DestroyFence(d.handle, fence, nullptr);
+        if (pool)
+            d.DestroyCommandPool(d.handle, pool, nullptr);
+        family = UINT32_MAX;
+        capacity = 0;
+        pending = false;
+        pool = {};
+        cmd = {};
+        fence = {};
+        buffer = {};
+        memory = {};
+        mapped = nullptr;
+    }
+    void check(VkResult r) {
+        if (r != VK_SUCCESS)
+            throw VulkanError(r);
+    }
+    // Prefer cached memory for buffers the CPU reads back; others are very slow to read.
+    void init(uint32_t queue_family, size_t bytes,
+              VkMemoryPropertyFlags preferred = VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
+        if (family == queue_family && bytes <= capacity)
+            return;
+        destroy();
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = queue_family;
+        check(d.CreateCommandPool(d.handle, &pi, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        check(d.AllocateCommandBuffers(d.handle, &ai, &cmd));
+        if (d.loader_data)
+            check(d.loader_data(d.handle, cmd));
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(d.CreateFence(d.handle, &fi, nullptr, &fence));
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        check(d.CreateBuffer(d.handle, &bi, nullptr, &buffer));
+        VkMemoryRequirements req;
+        d.GetBufferMemoryRequirements(d.handle, buffer, &req);
+        allocate(req, preferred);
+        check(d.BindBufferMemory(d.handle, buffer, memory, 0));
+        void *ptr = nullptr;
+        check(d.MapMemory(d.handle, memory, 0, VK_WHOLE_SIZE, 0, &ptr));
+        mapped = static_cast<uint8_t *>(ptr);
+        family = queue_family;
+        capacity = bytes;
+    }
+    void allocate(const VkMemoryRequirements &req, VkMemoryPropertyFlags preferred) {
+        constexpr VkMemoryPropertyFlags required =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        auto result = VK_ERROR_FEATURE_NOT_PRESENT;
+        for (auto flags : {required | preferred, required})
+            for (uint32_t i = 0; i < d.memory.memoryTypeCount; ++i) {
+                const auto &type = d.memory.memoryTypes[i];
+                if (!(req.memoryTypeBits & (1u << i)) || (type.propertyFlags & flags) != flags)
+                    continue;
+                // Without resizable BAR only 256 MiB of video memory is visible to the
+                // CPU. Leave that to the game, which needs it more.
+                if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                    d.memory.memoryHeaps[type.heapIndex].size <= 256u << 20)
+                    continue;
+                VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                mi.allocationSize = req.size;
+                mi.memoryTypeIndex = i;
+                result = d.AllocateMemory(d.handle, &mi, nullptr, &memory);
+                if (result == VK_SUCCESS)
+                    return;
+                memory = {};
+                break;
+            }
+        if (result == VK_ERROR_FEATURE_NOT_PRESENT)
+            throw std::runtime_error("no coherent host memory");
+        throw VulkanError(result);
+    }
+    void begin() {
+        wait();
+        check(d.ResetCommandPool(d.handle, pool, 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(d.BeginCommandBuffer(cmd, &bi));
+    }
+    void barrier(VkImage image, VkImageLayout old, VkImageLayout next) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = old;
+        b.newLayout = next;
+        b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    }
+    // Make a finished copy into the buffer readable by the CPU.
+    void host_barrier() {
+        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                             &b, 0, nullptr, 0, nullptr);
+    }
+    void submit(VkQueue queue, uint32_t count, const VkSemaphore *waits,
+                VkSemaphore signal = VK_NULL_HANDLE, bool *consumed = nullptr) {
+        check(d.EndCommandBuffer(cmd));
+        check(d.ResetFences(d.handle, 1, &fence));
+        std::vector<VkPipelineStageFlags> stages(count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = count;
+        si.pWaitSemaphores = waits;
+        si.pWaitDstStageMask = stages.data();
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        if (signal) {
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &signal;
+        }
+        check(d.QueueSubmit(queue, 1, &si, fence));
+        pending = true;
+        if (consumed)
+            *consumed = true;
+    }
+    bool done() {
+        if (pending) {
+            auto r = d.GetFenceStatus(d.handle, fence);
+            if (r == VK_NOT_READY)
+                return false;
+            check(r);
+            pending = false;
+        }
+        return true;
+    }
+    void wait() {
+        if (pending)
+            check(d.WaitForFences(d.handle, 1, &fence, VK_TRUE, UINT64_MAX));
+        pending = false;
+    }
+};
+struct Hud {
+    uint32_t x = 0, y = 0, w = 0, h = 0, frame_w = 0, frame_h = 0;
+    uint64_t version = 0; // Changes whenever the pixels do.
+    std::vector<uint8_t> pixels;
+};
+// What it takes to draw the HUD on one swapchain image. By the time the game has
+// reacquired that image, the previous use has finished and can be overwritten.
+struct Composite {
+    Transfer t;
+    VkDescriptorPool pool{};
+    VkDescriptorSet set{};
+    uint64_t version = UINT64_MAX; // HUD already in the buffer.
+    explicit Composite(Device &device) : t(device) {}
+    ~Composite() { destroy(); }
+    void destroy() {
+        t.destroy();
+        if (pool)
+            t.d.DestroyDescriptorPool(t.d.handle, pool, nullptr);
+        pool = {};
+        set = {};
+        version = UINT64_MAX;
+    }
+    void init(uint32_t family, size_t bytes) {
+        if (set && t.family == family && bytes <= t.capacity)
+            return;
+        destroy();
+        // The GPU reads and writes this every frame, and the CPU only fills it once.
+        t.init(family, bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        auto &d = t.d;
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 1;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &size;
+        t.check(d.CreateDescriptorPool(d.handle, &pi, nullptr, &pool));
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &d.descriptor_layout;
+        t.check(d.AllocateDescriptorSets(d.handle, &ai, &set));
+        VkDescriptorBufferInfo buffer{t.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &buffer;
+        d.UpdateDescriptorSets(d.handle, 1, &write, 0, nullptr);
+    }
+};
+// Packed regions keep their physical frame coordinates. Preserve the exact
+// source pixels, including a small rounding margin at fractional UI scales.
+struct CaptureRegion {
+    uint32_t x, y, w, h;
+};
+// Pixels on their way back from the GPU, handed to the CLI by a later present.
+struct Readback {
+    Transfer t;
+    bool pending = false, choice = false;
+    uint64_t request = 0;
+    size_t bytes = 0;
+    std::vector<CaptureRegion> regions;
+    std::chrono::steady_clock::time_point start{};
+    explicit Readback(Device &device) : t(device) {}
+};
 struct Queue {
     std::shared_ptr<Device> device;
     uint32_t family;
@@ -145,12 +380,27 @@ struct Swapchain {
     std::chrono::steady_clock::time_point next_choice{}, choice_deadline{};
     bool enabled = false;
     bool wayland = false;
+    Hud hud;
+    struct stat hud_file {}; // Identifies the file that hud was read from.
+    std::map<VkImage, std::unique_ptr<Composite>> composites;
+    std::unique_ptr<Readback> readback;
+    // Must run while the device exists, so the destructor is too late.
+    void release() {
+        composites.clear();
+        readback.reset();
+        for (auto semaphore : ready)
+            if (semaphore)
+                device->DestroySemaphore(device->handle, semaphore, nullptr);
+        ready.clear();
+    }
 };
 std::mutex mutex;
 std::map<void *, std::shared_ptr<Instance>> instances;
 std::map<VkDevice, std::shared_ptr<Device>> devices;
 std::map<VkQueue, Queue> queues;
-std::map<VkSwapchainKHR, std::shared_ptr<Swapchain>> swaps;
+// Never destroyed: if the game exits without cleaning up, the driver may already be
+// gone when static destructors would release these resources.
+auto &swaps = *new std::map<VkSwapchainKHR, std::shared_ptr<Swapchain>>;
 std::map<VkSurfaceKHR, bool> wayland_surfaces;
 void *dispatch_key(void *h) { return *reinterpret_cast<void **>(h); }
 std::string session() {
@@ -245,10 +495,6 @@ void counter(const std::string &path, uint64_t value) {
     auto s = std::to_string(value);
     atomic_write(path, s.data(), s.size());
 }
-struct Hud {
-    uint32_t x = 0, y = 0, w = 0, h = 0, frame_w = 0, frame_h = 0;
-    std::vector<uint8_t> pixels;
-};
 // Fixed little-endian wire format, independent of the game's pointer width.
 uint32_t le32(const uint8_t *p) {
     return p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
@@ -278,11 +524,28 @@ Hud read_hud(VkExtent2D extent) {
         return Hud{};
     return hud;
 }
-// Packed regions keep their physical frame coordinates. Preserve the exact
-// source pixels, including a small rounding margin at fractional UI scales.
-struct CaptureRegion {
-    uint32_t x, y, w, h;
-};
+// The CLI replaces the whole file to change the HUD and removes it to hide it, so
+// the pixels only need to be read again when it is a different file.
+void update_hud(Swapchain &s) {
+    static uint64_t version = 0;
+    struct stat file {};
+    if (stat(pidfile("hud").c_str(), &file)) {
+        if (s.hud_file.st_ino)
+            s.hud = {};
+        s.hud_file = {};
+        return;
+    }
+    auto same_time = [](const timespec &a, const timespec &b) {
+        return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+    };
+    if (file.st_ino == s.hud_file.st_ino && file.st_dev == s.hud_file.st_dev &&
+        file.st_size == s.hud_file.st_size && same_time(file.st_mtim, s.hud_file.st_mtim) &&
+        same_time(file.st_ctim, s.hud_file.st_ctim))
+        return;
+    s.hud = read_hud(s.extent);
+    s.hud.version = ++version;
+    s.hud_file = file;
+}
 std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request,
                                            unsigned choice_slots = 0) {
     // Match the physical UI geometry in lib/src/util.rs and lib/src/ocr.rs.
@@ -320,6 +583,14 @@ std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request,
         add(s.extent.width / 2.f - 960.f * scale / 2.f,
             220.f * scale + 240.f * scale - 48.f * scale, 960.f * scale, 48.f * scale);
     return regions;
+}
+float hdr_white() {
+    if (const char *e = getenv("WFFP_HDR_WHITE")) {
+        float f = std::strtof(e, nullptr);
+        if (std::isfinite(f) && f >= 80 && f <= 1000)
+            return f;
+    }
+    return 203.f;
 }
 void write_frame(Swapchain &s, const uint8_t *data, const std::vector<CaptureRegion> &regions,
                  uint64_t request, float white, bool choice = false) {
@@ -435,112 +706,6 @@ class Keyboard {
     }
 };
 Keyboard keyboard;
-struct Transfer {
-    Device &d;
-    bool *consumed = nullptr;
-    VkCommandPool pool{};
-    VkCommandBuffer cmd{};
-    VkFence fence{};
-    VkBuffer buffer{};
-    VkDeviceMemory memory{};
-    uint8_t *mapped = nullptr;
-    explicit Transfer(Device &device, bool *consumed_ = nullptr) : d(device), consumed(consumed_) {}
-    ~Transfer() {
-        if (mapped)
-            d.UnmapMemory(d.handle, memory);
-        if (buffer)
-            d.DestroyBuffer(d.handle, buffer, nullptr);
-        if (memory)
-            d.FreeMemory(d.handle, memory, nullptr);
-        if (fence)
-            d.DestroyFence(d.handle, fence, nullptr);
-        if (pool)
-            d.DestroyCommandPool(d.handle, pool, nullptr);
-    }
-    void check(VkResult r) {
-        if (r != VK_SUCCESS)
-            throw VulkanError(r);
-    }
-    void init(uint32_t family, size_t bytes) {
-        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pi.queueFamilyIndex = family;
-        check(d.CreateCommandPool(d.handle, &pi, nullptr, &pool));
-        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        ai.commandPool = pool;
-        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ai.commandBufferCount = 1;
-        check(d.AllocateCommandBuffers(d.handle, &ai, &cmd));
-        if (d.loader_data)
-            check(d.loader_data(d.handle, cmd));
-        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        check(d.CreateFence(d.handle, &fi, nullptr, &fence));
-        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = bytes;
-        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        check(d.CreateBuffer(d.handle, &bi, nullptr, &buffer));
-        VkMemoryRequirements req;
-        d.GetBufferMemoryRequirements(d.handle, buffer, &req);
-        uint32_t type = UINT32_MAX;
-        for (uint32_t i = 0; i < d.memory.memoryTypeCount; ++i)
-            if ((req.memoryTypeBits & (1u << i)) &&
-                (d.memory.memoryTypes[i].propertyFlags &
-                 (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
-                    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-                type = i;
-                break;
-            }
-        if (type == UINT32_MAX)
-            throw std::runtime_error("no coherent host memory");
-        VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mi.allocationSize = req.size;
-        mi.memoryTypeIndex = type;
-        check(d.AllocateMemory(d.handle, &mi, nullptr, &memory));
-        check(d.BindBufferMemory(d.handle, buffer, memory, 0));
-        void *ptr = nullptr;
-        check(d.MapMemory(d.handle, memory, 0, VK_WHOLE_SIZE, 0, &ptr));
-        mapped = static_cast<uint8_t *>(ptr);
-    }
-    void begin() {
-        check(d.ResetCommandPool(d.handle, pool, 0));
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(d.BeginCommandBuffer(cmd, &bi));
-    }
-    void barrier(VkImage image, VkImageLayout old, VkImageLayout next) {
-        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.oldLayout = old;
-        b.newLayout = next;
-        b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = image;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    }
-    void submit(VkQueue queue, uint32_t count, const VkSemaphore *waits,
-                VkSemaphore signal = VK_NULL_HANDLE) {
-        check(d.EndCommandBuffer(cmd));
-        check(d.ResetFences(d.handle, 1, &fence));
-        std::vector<VkPipelineStageFlags> stages(count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.waitSemaphoreCount = count;
-        si.pWaitSemaphores = waits;
-        si.pWaitDstStageMask = stages.data();
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        if (signal) {
-            si.signalSemaphoreCount = 1;
-            si.pSignalSemaphores = &signal;
-        }
-        check(d.QueueSubmit(queue, 1, &si, fence));
-        if (consumed)
-            *consumed = true;
-        // Finite host resource lifetime; no OCR, network, or file waits on the render queue.
-        check(d.WaitForFences(d.handle, 1, &fence, VK_TRUE, UINT64_MAX));
-    }
-};
 // Compose on a storage buffer so swapchains need only transfer usage, not
 // storage-image support or extra game features. No host readback while visible.
 void gpu_composite(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_t wait_count,
@@ -549,39 +714,16 @@ void gpu_composite(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, u
     auto &d = *q.device;
     d.create_compositor();
     size_t count = size_t(hud.w) * hud.h, game_bytes = count * pixel_size(s.format);
-    Transfer t(d, consumed);
-    t.init(q.family, game_bytes + count * 4);
-    std::memcpy(t.mapped + game_bytes, hud.pixels.data(), count * 4);
-    VkDescriptorPool pool{};
-    struct Cleanup {
-        Device &d;
-        VkDescriptorPool &pool;
-        ~Cleanup() {
-            if (pool)
-                d.DestroyDescriptorPool(d.handle, pool, nullptr);
-        }
-    } cleanup{d, pool};
-    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
-    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = 1;
-    pi.poolSizeCount = 1;
-    pi.pPoolSizes = &size;
-    t.check(d.CreateDescriptorPool(d.handle, &pi, nullptr, &pool));
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = pool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &d.descriptor_layout;
-    VkDescriptorSet set{};
-    t.check(d.AllocateDescriptorSets(d.handle, &ai, &set));
-    VkDescriptorBufferInfo buffer{t.buffer, 0, game_bytes + count * 4};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = set;
-    write.dstBinding = 0;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    write.pBufferInfo = &buffer;
-    d.UpdateDescriptorSets(d.handle, 1, &write, 0, nullptr);
+    auto &slot = s.composites[image];
+    if (!slot)
+        slot = std::make_unique<Composite>(d);
+    slot->init(q.family, game_bytes + count * 4);
+    auto &t = slot->t;
     t.begin();
+    if (slot->version != hud.version) {
+        std::memcpy(t.mapped + game_bytes, hud.pixels.data(), count * 4);
+        slot->version = hud.version;
+    }
     t.barrier(image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -612,8 +754,8 @@ void gpu_composite(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, u
         float white;
     } params{format, space, uint32_t(count), uint32_t(game_bytes / 4), white};
     d.CmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
-    d.CmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline_layout, 0, 1, &set, 0,
-                            nullptr);
+    d.CmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline_layout, 0, 1,
+                            &slot->set, 0, nullptr);
     d.CmdPushConstants(t.cmd, d.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params),
                        &params);
     d.CmdDispatch(t.cmd, 256, (count + 16383) / 16384, 1);
@@ -625,24 +767,50 @@ void gpu_composite(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, u
     d.CmdCopyBufferToImage(t.cmd, t.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                            &region);
     t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layout);
-    t.submit(queue, wait_count, waits, signal);
+    t.submit(queue, wait_count, waits, signal, consumed);
 }
-// Used by the swapchain hook and the windowless integration test. Capture always precedes HUD
+// Hand over a capture once the GPU has finished it, normally at the next present.
+void collect_readback(Swapchain &s, bool wait = false) {
+    if (!s.readback || !s.readback->pending)
+        return;
+    auto &r = *s.readback;
+    if (wait)
+        r.t.wait();
+    else if (!r.t.done())
+        return;
+    r.pending = false;
+    auto ready = std::chrono::steady_clock::now();
+    write_frame(s, r.t.mapped, r.regions, r.request, hdr_white(), r.choice);
+    if (getenv("WFFP_TIMINGS")) {
+        auto ms = [](auto duration) {
+            return std::chrono::duration<double, std::milli>(duration).count();
+        };
+        char message[256];
+        std::snprintf(message, sizeof(message),
+                      "Capture timing: request=%llu, GPU readback %.2f ms, convert/write %.2f ms, %zu bytes from %zu regions",
+                      static_cast<unsigned long long>(r.request), ms(ready - r.start),
+                      ms(std::chrono::steady_clock::now() - ready), r.bytes, r.regions.size());
+        log(message);
+    }
+}
+// Without a HUD, give back the memory as the game cycles through its images.
+void release_unused(Swapchain &s, VkImage image) {
+    s.composites.erase(image);
+    if (s.readback && !s.readback->pending)
+        s.readback.reset();
+}
+// Used by the swapchain hook and the windowless integration tests. Capture always precedes HUD
 // composition.
 void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_t wait_count,
              const VkSemaphore *waits, VkSemaphore signal, const Hud &hud, bool capture,
              uint64_t request, VkImageLayout layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
              bool *consumed = nullptr, unsigned choice_slots = 0) {
     bool visible = !hud.pixels.empty();
-    float white = 203.f;
-    if (const char *e = getenv("WFFP_HDR_WHITE")) {
-        float f = std::strtof(e, nullptr);
-        if (std::isfinite(f) && f >= 80 && f <= 1000)
-            white = f;
-    }
+    float white = hdr_white();
     bool compute = q.device->families[q.family].queueFlags & VK_QUEUE_COMPUTE_BIT;
     if (capture) {
-        auto start = std::chrono::steady_clock::now();
+        // Captures are far apart, so this waits only if the last one is still in flight.
+        collect_readback(s, true);
         auto regions = capture_regions(s, request, choice_slots);
         std::vector<VkBufferImageCopy> copies;
         size_t bytes = 0;
@@ -657,29 +825,25 @@ void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_
         }
         if (copies.empty())
             throw std::runtime_error("no valid OCR capture regions");
-        Transfer t(*q.device, consumed);
-        t.init(q.family, bytes);
-        t.begin();
-        t.barrier(image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        q.device->CmdCopyImageToBuffer(t.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                       t.buffer, uint32_t(copies.size()), copies.data());
-        t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
-        t.submit(queue, wait_count, waits, visible ? VK_NULL_HANDLE : signal);
-        auto readback = std::chrono::steady_clock::now();
-        write_frame(s, t.mapped, regions, request, white, choice_slots != 0);
-        if (getenv("WFFP_TIMINGS")) {
-            auto ms = [](auto duration) {
-                return std::chrono::duration<double, std::milli>(duration).count();
-            };
-            char message[256];
-            std::snprintf(message, sizeof(message),
-                          "Capture timing: request=%llu, GPU readback %.2f ms, convert/write %.2f ms, %zu bytes from %zu regions",
-                          static_cast<unsigned long long>(request), ms(readback - start),
-                          ms(std::chrono::steady_clock::now() - readback), bytes, regions.size());
-            log(message);
-        }
-        // Capture excludes any visible HUD. Compose it only after the readback,
-        // using its own small rectangle on either the GPU or CPU fallback.
+        if (!s.readback)
+            s.readback = std::make_unique<Readback>(*q.device);
+        auto &r = *s.readback;
+        r.t.init(q.family, bytes);
+        r.t.begin();
+        r.t.barrier(image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        q.device->CmdCopyImageToBuffer(r.t.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       r.t.buffer, uint32_t(copies.size()), copies.data());
+        r.t.host_barrier();
+        r.t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
+        r.t.submit(queue, wait_count, waits, visible ? VK_NULL_HANDLE : signal, consumed);
+        r.start = std::chrono::steady_clock::now();
+        r.regions = std::move(regions);
+        r.request = request;
+        r.bytes = bytes;
+        r.choice = choice_slots != 0;
+        r.pending = true;
+        // Capture excludes any visible HUD: the queue runs that copy before composing
+        // the HUD in its own small rectangle on either the GPU or CPU fallback.
         if (visible)
             process(s, image, q, queue, 0, nullptr, signal, hud, false, request, layout,
                     consumed);
@@ -689,9 +853,10 @@ void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_
         gpu_composite(s, image, q, queue, wait_count, waits, signal, hud, white, layout, consumed);
         return;
     }
+    // Rare queues without compute support: blending on the CPU has to wait for the pixels.
     uint32_t x = hud.x, y = hud.y, w = hud.w, h = hud.h;
     unsigned stride = pixel_size(s.format);
-    Transfer t(*q.device, consumed);
+    Transfer t(*q.device);
     t.init(q.family, size_t(w) * h * stride);
     t.begin();
     t.barrier(image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -701,8 +866,10 @@ void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_
     region.imageExtent = {w, h, 1};
     q.device->CmdCopyImageToBuffer(t.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.buffer, 1,
                                    &region);
+    t.host_barrier();
     t.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
-    t.submit(queue, wait_count, waits, visible ? VK_NULL_HANDLE : signal);
+    t.submit(queue, wait_count, waits, visible ? VK_NULL_HANDLE : signal, consumed);
+    t.wait();
     if (visible) {
         // Copy only the HUD rectangle back. Pixels outside it are never round-tripped.
         for (uint32_t row = 0; row < hud.h; ++row) {
@@ -820,6 +987,12 @@ VKAPI_ATTR void VKAPI_CALL wffpDestroyDevice(VkDevice device, const VkAllocation
             if (it->second.device == d)
                 it = wffp::queues.erase(it);
             else
+                ++it;
+        for (auto it = wffp::swaps.begin(); it != wffp::swaps.end();)
+            if (it->second->device == d) {
+                it->second->release();
+                it = wffp::swaps.erase(it);
+            } else
                 ++it;
     }
     d->destroy_compositor();
@@ -992,6 +1165,13 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpCreateSwapchainKHR(VkDevice device,
     {
         std::lock_guard guard(wffp::mutex);
         wffp::swaps[*out] = s;
+        // Compiling the shader can take 20 ms. Do it while the game is loading, not in the
+        // first frame with a HUD, which tries again if this fails.
+        if (s->enabled)
+            try {
+                d->create_compositor();
+            } catch (const wffp::VulkanError &) {
+            }
     }
     return VK_SUCCESS;
 }
@@ -1001,23 +1181,24 @@ VKAPI_ATTR void VKAPI_CALL wffpDestroySwapchainKHR(VkDevice device, VkSwapchainK
     auto d = wffp::devices.at(device);
     auto it = wffp::swaps.find(swap);
     if (it != wffp::swaps.end()) {
-        for (auto sem : it->second->ready)
-            if (sem)
-                d->DestroySemaphore(device, sem, nullptr);
+        it->second->release();
         wffp::swaps.erase(it);
     }
     d->DestroySwapchainKHR(device, swap, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
     // Short, serialized hook; applications already externally synchronize their queue.
-    std::lock_guard guard(wffp::mutex);
+    // Only the CPU fallback waits for the GPU here, and presenting, which can block, is
+    // unlocked.
+    std::unique_lock guard(wffp::mutex);
     auto qi = wffp::queues.find(queue);
     if (qi == wffp::queues.end())
         return VK_ERROR_INITIALIZATION_FAILED;
-    auto &q = qi->second;
+    auto q = qi->second;
     auto copy = *info;
     if (wffp::session().empty()) {
         wffp::capture_cursor.cancel();
+        guard.unlock();
         return q.device->QueuePresentKHR(queue, info);
     }
     std::vector<VkSemaphore> signals;
@@ -1059,7 +1240,9 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
               (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) ||
             info->pImageIndices[i] >= s.images.size())
             continue;
-        auto hud = wffp::read_hud(s.extent);
+        wffp::update_hud(s);
+        const auto &hud = s.hud;
+        auto image = s.images[info->pImageIndices[i]];
         bool capture = capture_ready && request && request != s.last_capture;
         // A live relic screen may change selection until countdown completion.
         // Reuse readback without hiding the cursor or triggering OCR again.
@@ -1074,15 +1257,34 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
                 tracked == request && (slots == 3 || slots == 4))
                 choice_slots = slots;
         }
-        if (hud.pixels.empty() && !capture)
-            continue;
         // Once any submit consumes the game's waits, subsequent swapchains run on this same queue.
         // Each image has its own present semaphore, reused only after the game reacquires that
         // image.
         auto signal = s.ready[info->pImageIndices[i]];
         bool consumed = false;
+        // A resource allocation failure must disable the HUD, not the game. Work that was
+        // already submitted has to finish, as this present may no longer wait for it.
+        auto disable = [&] {
+            s.enabled = false;
+            if (consumed) {
+                wait_count = 0;
+                waits = nullptr;
+            }
+            try {
+                wffp::collect_readback(s, true);
+            } catch (const std::exception &e) {
+                wffp::log(e.what());
+            }
+            s.composites.clear();
+            s.readback.reset();
+        };
         try {
-            wffp::process(s, s.images[info->pImageIndices[i]], q, queue, wait_count, waits, signal,
+            wffp::collect_readback(s);
+            if (hud.pixels.empty() && !capture) {
+                wffp::release_unused(s, image);
+                continue;
+            }
+            wffp::process(s, image, q, queue, wait_count, waits, signal,
                           hud, capture || choice_slots, request, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                           &consumed, choice_slots);
             wait_count = 0;
@@ -1097,19 +1299,10 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
             wffp::log(e.what());
             if (e.result == VK_ERROR_DEVICE_LOST)
                 return e.result;
-            // A resource allocation failure must disable the HUD, not the game.
-            s.enabled = false;
-            if (consumed) {
-                wait_count = 0;
-                waits = nullptr;
-            }
+            disable();
         } catch (const std::exception &e) {
             wffp::log(e.what());
-            s.enabled = false;
-            if (consumed) {
-                wait_count = 0;
-                waits = nullptr;
-            }
+            disable();
         }
     }
     restore_cursor.restore();
@@ -1120,6 +1313,7 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
         copy.waitSemaphoreCount = wait_count;
         copy.pWaitSemaphores = waits;
     }
+    guard.unlock();
     return q.device->QueuePresentKHR(queue, &copy);
 }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wffpGetDeviceProcAddr(VkDevice device, const char *name) {

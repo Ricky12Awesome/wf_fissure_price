@@ -23,6 +23,204 @@ static void expect(bool value, const char *what) {
     if (!value)
         throw std::runtime_error(what);
 }
+// Drive the real present hook with a stand-in for the presentation engine.
+static unsigned gpu_waits = 0;
+static VKAPI_ATTR VkResult VKAPI_CALL fake_present(VkQueue queue, const VkPresentInfoKHR *info) {
+    std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount,
+                                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.waitSemaphoreCount = info->waitSemaphoreCount;
+    submit.pWaitSemaphores = info->pWaitSemaphores;
+    submit.pWaitDstStageMask = stages.data();
+    return vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
+}
+static VKAPI_ATTR void VKAPI_CALL destroy_swapchain(VkDevice, VkSwapchainKHR,
+                                                    const VkAllocationCallbacks *) {}
+static void test_present_hook(std::shared_ptr<wffp::Device> d, VkQueue queue, uint32_t family) {
+    constexpr unsigned images = 2;
+    constexpr uint64_t request = 1000;
+    auto device = d->handle;
+    d->QueuePresentKHR = fake_present;
+    d->DestroySwapchainKHR = destroy_swapchain;
+    wffp::devices[device] = d;
+    wffp::queues.insert_or_assign(queue, wffp::Queue{d, family});
+    auto s = std::make_shared<wffp::Swapchain>();
+    s->device = d;
+    s->extent = {640, 360};
+    s->format = VK_FORMAT_R8G8B8A8_UNORM;
+    s->space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    s->enabled = true;
+    auto swapchain = reinterpret_cast<VkSwapchainKHR>(uint64_t(1));
+    wffp::swaps[swapchain] = s;
+
+    VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkDeviceMemory memory[images];
+    VkSemaphore rendered[images];
+    std::unique_ptr<wffp::Transfer> render[images];
+    for (unsigned i = 0; i < images; ++i) {
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = s->format;
+        ii.extent = {s->extent.width, s->extent.height, 1};
+        ii.mipLevels = ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        s->images.emplace_back();
+        check(vkCreateImage(device, &ii, nullptr, &s->images[i]));
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device, s->images[i], &req);
+        VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mi.allocationSize = req.size;
+        while (!(req.memoryTypeBits & (1u << mi.memoryTypeIndex)))
+            ++mi.memoryTypeIndex;
+        check(vkAllocateMemory(device, &mi, nullptr, &memory[i]));
+        check(vkBindImageMemory(device, s->images[i], memory[i], 0));
+        s->ready.emplace_back();
+        check(vkCreateSemaphore(device, &si, nullptr, &s->ready[i]));
+        check(vkCreateSemaphore(device, &si, nullptr, &rendered[i]));
+        render[i] = std::make_unique<wffp::Transfer>(*d);
+        render[i]->init(family, 4);
+    }
+    // One frame of a game that clears the image to gray.
+    auto present = [&](uint32_t i, bool enabled = true) {
+        auto &t = *render[i];
+        t.begin();
+        t.barrier(s->images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkClearColorValue gray{{.5f, .5f, .5f, 1.f}};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(t.cmd, s->images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &gray, 1,
+                             &range);
+        t.barrier(s->images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        t.submit(queue, 0, nullptr, rendered[i]);
+        VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        info.waitSemaphoreCount = 1;
+        info.pWaitSemaphores = &rendered[i];
+        info.swapchainCount = 1;
+        info.pSwapchains = &swapchain;
+        info.pImageIndices = &i;
+        check(wffpQueuePresentKHR(queue, &info));
+        expect(s->enabled == enabled, "present hook changed whether the HUD is enabled");
+    };
+    // Compare one pixel inside the HUD and one outside it.
+    auto shows = [&](uint32_t i, std::array<uint8_t, 3> hud) {
+        check(vkQueueWaitIdle(queue));
+        wffp::Transfer t(*d);
+        t.init(family, 8);
+        t.begin();
+        t.barrier(s->images[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy copies[2]{};
+        for (unsigned k = 0; k < 2; ++k) {
+            copies[k].bufferOffset = k * 4;
+            copies[k].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copies[k].imageOffset = {k ? 5 : 20, 20, 0};
+            copies[k].imageExtent = {1, 1, 1};
+        }
+        vkCmdCopyImageToBuffer(t.cmd, s->images[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.buffer,
+                               2, copies);
+        t.host_barrier();
+        t.barrier(s->images[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        t.submit(queue, 0, nullptr);
+        t.wait();
+        for (unsigned k = 0; k < 3; ++k)
+            if (std::abs(t.mapped[k] - hud[k]) > 1 || std::abs(t.mapped[4 + k] - 128) > 1)
+                return false;
+        return true;
+    };
+    auto write_hud = [&](std::array<uint8_t, 3> color, uint32_t size) {
+        std::vector<uint8_t> out{'W', 'F', 'H', '1'};
+        for (uint32_t value : {10u, 10u, size, size, s->extent.width, s->extent.height})
+            wffp::put32(out, value);
+        for (unsigned i = 0; i < size * size; ++i)
+            out.insert(out.end(), {color[0], color[1], color[2], 255});
+        wffp::atomic_write(wffp::pidfile("hud"), out.data(), out.size());
+    };
+    constexpr std::array<uint8_t, 3> gray{128, 128, 128}, red{255, 0, 0}, green{0, 255, 0};
+
+    auto frame = wffp::pidfile("frame");
+    std::filesystem::remove(frame);
+    wffp::counter(wffp::file("capture"), request);
+    write_hud(red, 32);
+    // While the GPU is busy with the first frames, the hook must neither wait nor hand
+    // over the unfinished capture.
+    d->GetFenceStatus = [](VkDevice, VkFence) { return VK_NOT_READY; };
+    d->WaitForFences = [](VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all,
+                          uint64_t timeout) {
+        ++gpu_waits;
+        return vkWaitForFences(device, count, fences, all, timeout);
+    };
+    for (unsigned i = 0; i < images; ++i)
+        present(i);
+    expect(gpu_waits == 0, "present hook waited for the GPU");
+    expect(!std::filesystem::exists(frame), "unfinished capture was handed over");
+    d->load();
+    d->QueuePresentKHR = fake_present;
+    d->DestroySwapchainKHR = destroy_swapchain;
+    expect(shows(0, red) && shows(1, red), "HUD missing after an asynchronous present");
+    present(0);
+    {
+        std::ifstream capture(frame, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(capture)), {});
+        expect(bytes.size() > 24 && wffp::le32(bytes.data() + 12) == request,
+               "a later present should deliver the capture");
+    }
+
+    // An unchanged HUD keeps its resources; a new one reaches every image.
+    auto version = s->hud.version;
+    auto buffer = s->composites.at(s->images[0])->t.buffer;
+    present(1);
+    present(0);
+    expect(s->hud.version == version && s->composites.at(s->images[0])->t.buffer == buffer,
+           "unchanged HUD was loaded again");
+    for (auto [color, size] : {std::pair{green, 32u}, std::pair{red, 64u}, std::pair{green, 16u}}) {
+        write_hud(color, size);
+        for (unsigned i = 0; i < images; ++i) {
+            present(i);
+            expect(shows(i, color), "replaced HUD was not shown");
+        }
+    }
+
+    std::filesystem::remove(wffp::pidfile("hud"));
+    for (unsigned i = 0; i < images; ++i) {
+        present(i);
+        expect(shows(i, gray), "closed HUD is still shown");
+    }
+    expect(s->composites.empty() && !s->readback, "closed HUD kept its GPU memory");
+
+    // Running out of memory while showing a capture's HUD costs the HUD, not the capture.
+    std::filesystem::remove(frame);
+    wffp::counter(wffp::file("capture"), request + 1);
+    write_hud(red, 32);
+    auto create_pool = d->CreateDescriptorPool;
+    d->CreateDescriptorPool = [](VkDevice, const VkDescriptorPoolCreateInfo *,
+                                 const VkAllocationCallbacks *, VkDescriptorPool *) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+    present(0, false);
+    d->CreateDescriptorPool = create_pool;
+    expect(std::filesystem::exists(frame), "failed HUD lost its capture");
+    expect(shows(0, gray), "failed HUD changed the frame");
+    expect(s->composites.empty() && !s->readback, "disabled HUD kept its GPU memory");
+    s->enabled = true;
+
+    // Resources still in use when the HUD was last shown go away with the swapchain.
+    present(0);
+    check(vkQueueWaitIdle(queue)); // As games do, so that no present uses the semaphores.
+    wffpDestroySwapchainKHR(device, swapchain, nullptr);
+    expect(s->composites.empty() && s->ready.empty(), "swapchain resources leaked");
+    std::filesystem::remove(wffp::pidfile("hud"));
+    std::filesystem::remove(wffp::file("capture"));
+    check(vkQueueWaitIdle(queue));
+    for (unsigned i = 0; i < images; ++i) {
+        render[i].reset();
+        vkDestroySemaphore(device, rendered[i], nullptr);
+        vkDestroyImage(device, s->images[i], nullptr);
+        vkFreeMemory(device, memory[i], nullptr);
+    }
+    std::cout << "Asynchronous present hook passed.\n";
+}
 int main() try {
     setenv("WFFP_GAME_SHORTCUT", "none", 1);
     unsetenv("DISPLAY");
@@ -47,7 +245,7 @@ int main() try {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_1;
     const char *layer = "VK_LAYER_KHRONOS_validation";
-    const char *ext = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    const char *extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME};
     VkDebugUtilsMessengerCreateInfoEXT debug{
         VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
     debug.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
@@ -59,8 +257,8 @@ int main() try {
     ci.pApplicationInfo = &app;
     ci.enabledLayerCount = 1;
     ci.ppEnabledLayerNames = &layer;
-    ci.enabledExtensionCount = 1;
-    ci.ppEnabledExtensionNames = &ext;
+    ci.enabledExtensionCount = 2;
+    ci.ppEnabledExtensionNames = extensions;
     ci.pNext = &debug;
     VkInstance instance;
     check(vkCreateInstance(&ci, nullptr, &instance));
@@ -89,6 +287,9 @@ int main() try {
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
+    const char *swapchain = VK_KHR_SWAPCHAIN_EXTENSION_NAME; // For the present layout.
+    di.enabledExtensionCount = 1;
+    di.ppEnabledExtensionNames = &swapchain;
     VkDevice handle;
     check(vkCreateDevice(physical, &di, nullptr, &handle));
     VkQueue queue;
@@ -101,6 +302,7 @@ int main() try {
     vkGetPhysicalDeviceMemoryProperties(physical, &d->memory);
     d->families = props;
     wffp::Queue q{d, family};
+    test_present_hook(d, queue, family);
     const std::pair<VkFormat, VkColorSpaceKHR> cases[] = {
         {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
         {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
@@ -236,6 +438,8 @@ int main() try {
                 upload.barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                VK_IMAGE_LAYOUT_GENERAL);
                 upload.submit(queue, 1, &done);
+                upload.wait();
+                wffp::collect_readback(s, true);
                 for (uint32_t y = 0; y < extent.height; ++y)
                     for (uint32_t x = 0; x < extent.width; ++x) {
                         size_t offset = (size_t(y) * extent.width + x) * stride;
@@ -299,6 +503,7 @@ int main() try {
                               VK_IMAGE_LAYOUT_GENERAL, nullptr, 4);
                 check(vkQueueSubmit(queue, 1, &consume, VK_NULL_HANDLE));
                 check(vkQueueWaitIdle(queue));
+                wffp::collect_readback(s, true);
                 std::ifstream choice(wffp::pidfile("choice"), std::ios::binary);
                 std::vector<uint8_t> markers((std::istreambuf_iterator<char>(choice)), {});
                 expect(markers.size() >= 24 && markers.size() < bytes.size() &&
@@ -314,6 +519,7 @@ int main() try {
                               VK_IMAGE_LAYOUT_GENERAL);
                 check(vkQueueSubmit(queue, 1, &consume, VK_NULL_HANDLE));
                 check(vkQueueWaitIdle(queue));
+                wffp::collect_readback(s, true);
                 std::ifstream theme_capture(wffp::pidfile("frame"), std::ios::binary);
                 std::vector<uint8_t> theme_bytes((std::istreambuf_iterator<char>(theme_capture)), {});
                 expect(theme_bytes.size() < bytes.size() &&
@@ -321,6 +527,7 @@ int main() try {
                        "theme capture should contain only the title");
                 std::filesystem::remove(wffp::file("test-capture"));
                 d->families[family].queueFlags = flags;
+                s.release();
                 vkDestroySemaphore(handle, gate, nullptr);
                 vkDestroySemaphore(handle, done, nullptr);
             }
