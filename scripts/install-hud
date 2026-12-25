@@ -4,18 +4,26 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 prefix=${WFFP_PREFIX:-"$HOME/.local"}
 with_32=false
+with_gui=true
 while [ "$#" -gt 0 ]; do
     case $1 in
         --prefix) prefix=$2; shift 2 ;;
         --with-32) with_32=true; shift ;;
-        *) printf '%s\n' 'usage: scripts/install-hud [--prefix DIR] [--with-32]' >&2; exit 2 ;;
+        --without-gui) with_gui=false; shift ;;
+        *) printf '%s\n' 'usage: scripts/install-hud [--prefix DIR] [--with-32] [--without-gui]' >&2; exit 2 ;;
     esac
 done
 cd "$repo"
 # CARGO_TARGET_DIR and Cargo configuration can move the build output, so take the
 # binary's path from Cargo instead of assuming target/release.
-messages=$(cargo build --release --package cli --bin wffp-cli --message-format=json-render-diagnostics)
-cli=$(printf '%s\n' "$messages" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+build() {
+    messages=$(cargo build --release --package "$1" --bin "$2" --message-format=json-render-diagnostics) || return
+    printf '%s\n' "$messages" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'
+}
+cli=$(build cli wffp-cli)
+if [ "$with_gui" = true ]; then
+    gui=$(build gui wffp-gui)
+fi
 cmake -S layer -B target/layer-install -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib
 cmake --build target/layer-install
 cmake --install target/layer-install
@@ -27,4 +35,14 @@ if [ "$with_32" = true ]; then
 fi
 install -d "$prefix/bin"
 install -m 755 "$cli" scripts/wffp-hud "$prefix/bin/"
+if [ "$with_gui" = true ]; then
+    install -m 755 "$gui" "$prefix/bin/"
+    # Named after the window's application ID, so that desktops match the two.
+    entry=io.github.Ricky12Awesome.WFFissurePrice.Settings.desktop
+    install -d "$prefix/share/applications"
+    # Desktop entries unescape quoted arguments twice: as an argument, then as a string.
+    exec=$(printf '%s\n' "$prefix/bin/wffp-gui" | sed 's/[\\"`$]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+    sed "s|@EXEC@|$(printf '%s\n' "$exec" | sed 's/[\\&|]/\\&/g')|" "scripts/$entry.in" >"$prefix/share/applications/$entry"
+    chmod 644 "$prefix/share/applications/$entry"
+fi
 printf 'Installed. Add %s/bin to PATH, then use: wffp-hud COMMAND [ARGS...]\n' "$prefix"

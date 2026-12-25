@@ -1,7 +1,12 @@
-//! Read just the item stacks, equipment and foundry from WFHelper's local snapshot.
+//! Read just the item stacks, equipment, foundry and UI theme from WFHelper's local
+//! snapshot.
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use lib::theme::DefaultThemes;
 use lib::wfinfo::{Item, RewardSet, SetPart};
 use serde::Deserialize;
 
@@ -34,10 +39,13 @@ struct Snapshot {
     space_guns: Option<Vec<Gear>>,
     space_melee: Option<Vec<Gear>>,
     weapon_skins: Option<Vec<Gear>>,
+    theme_style: Option<String>,
 }
 
 #[derive(Default)]
 pub struct Inventory {
+    /// The UI theme set in Warframe.
+    pub theme: Option<DefaultThemes>,
     counts: HashMap<String, usize>,
     pending: HashSet<String>,
     sections: HashSet<&'static str>,
@@ -86,14 +94,17 @@ pub enum Status {
 }
 
 impl Inventory {
+    pub fn default_path() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("WFHelper/api-helper/inventory.json"))
+    }
+
     pub fn load() -> Option<Self> {
-        let path = dirs::config_dir()?.join("WFHelper/api-helper/inventory.json");
-        let data = fs::read(path).ok()?;
+        let data = fs::read(Self::default_path()?).ok()?;
         // A missing or partially written snapshot is unknown, never an empty inventory.
         Self::parse(&data).ok()
     }
 
-    fn parse(data: &[u8]) -> serde_json::Result<Self> {
+    pub(crate) fn parse(data: &[u8]) -> serde_json::Result<Self> {
         let snapshot: Snapshot = serde_json::from_slice(data)?;
         let mut counts = HashMap::new();
         for row in snapshot.recipes.into_iter().chain(snapshot.misc_items) {
@@ -119,6 +130,7 @@ impl Inventory {
             }
         }
         Ok(Self {
+            theme: snapshot.theme_style.as_deref().and_then(theme),
             counts,
             sections,
             pending: snapshot
@@ -167,9 +179,111 @@ impl Inventory {
     }
 }
 
+/// The UI theme set in Warframe, and when WFHelper saved this snapshot of it.
+pub fn saved_theme(path: &Path) -> Option<(DefaultThemes, SystemTime)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Snapshot {
+        theme_style: String,
+    }
+
+    let mut file = File::open(path).ok()?;
+    let saved = file.metadata().and_then(|file| file.modified()).ok()?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    let snapshot: Snapshot = serde_json::from_slice(&data).ok()?;
+    Some((theme(&snapshot.theme_style)?, saved))
+}
+
+/// The theme with this internal name, such as
+/// "/Lotus/Interface/Graphics/CustomUI/EquinoxStyle".
+fn theme(style: &str) -> Option<DefaultThemes> {
+    use DefaultThemes::*;
+
+    Some(match style.rsplit('/').next()? {
+        "BaruukStyle" => Baruuk,
+        "ConqueraStyle" => Conquera,
+        "ContrastStyle" => HighContrast,
+        "CorpusStyle" => Corpus,
+        "DeadlockStyle" => Deadlock,
+        "EquinoxStyle" => Equinox,
+        "FortunaStyle" => Fortuna,
+        "GrineerStyle" => Grineer,
+        "HelminthStyle" => Vitruvian,
+        "LegacyStyle" => Legacy,
+        "LotusStyle" => Lotus,
+        "LunarNewYearStyle" => LunarRenewal,
+        "NatahStyle" => DarkLotus,
+        "NidusStyle" => Nidus,
+        "OrokinStyle" => Orokin,
+        "RetroStyle" => Pom2,
+        "StalkerStyle" => Stalker,
+        "TennoStyle" => Tenno,
+        "ZephyrDeluxeStyle" => ZephyrHarrier,
+        // Including DrippyStyle, whose colors aren't known.
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_theme_with_or_without_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.json");
+        assert_eq!(saved_theme(&path), None);
+        let style = "/Lotus/Interface/Graphics/CustomUI/HelminthStyle";
+        fs::write(&path, format!(r#"{{"Suits":[],"ThemeStyle":"{style}"}}"#)).unwrap();
+        let (theme, saved) = saved_theme(&path).unwrap();
+        assert_eq!(theme, DefaultThemes::Vitruvian);
+        assert_eq!(saved, fs::metadata(&path).unwrap().modified().unwrap());
+
+        for (style, theme) in [
+            (
+                r#","ThemeStyle":"/Lotus/CustomUI/NatahStyle""#,
+                Some(DefaultThemes::DarkLotus),
+            ),
+            (r#","ThemeStyle":"/Lotus/CustomUI/DrippyStyle""#, None),
+            ("", None),
+        ] {
+            let snapshot = format!(r#"{{"Recipes":[],"MiscItems":[]{style}}}"#);
+            let inventory = Inventory::parse(snapshot.as_bytes()).unwrap();
+            assert_eq!(inventory.theme, theme);
+            fs::write(&path, snapshot).unwrap();
+            assert_eq!(saved_theme(&path).map(|(theme, _)| theme), theme);
+        }
+    }
+
+    #[test]
+    fn every_theme_has_an_internal_name() {
+        let names = [
+            "Baruuk",
+            "Conquera",
+            "Contrast",
+            "Corpus",
+            "Deadlock",
+            "Equinox",
+            "Fortuna",
+            "Grineer",
+            "Helminth",
+            "Legacy",
+            "Lotus",
+            "LunarNewYear",
+            "Natah",
+            "Nidus",
+            "Orokin",
+            "Retro",
+            "Stalker",
+            "Tenno",
+            "ZephyrDeluxe",
+        ];
+        let themes: HashSet<_> = names
+            .map(|name| theme(&format!("{name}Style")).unwrap())
+            .into();
+        assert_eq!(themes, HashSet::from(DefaultThemes::ALL));
+    }
 
     #[test]
     fn repeated_picks_survive_partial_sync_then_release_the_stack() {

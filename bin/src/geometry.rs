@@ -1,46 +1,13 @@
-#![allow(unused)]
-
 use std::env;
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
+use lib::config::{Geometry, GeometryMethod};
+use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct HyprWindow {
     pub at: [u32; 2],
     pub size: [u32; 2],
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
-#[serde(from = "[u32; 4]", into = "[u32; 4]")]
-pub struct Geometry {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl From<[u32; 4]> for Geometry {
-    fn from([x, y, width, height]: [u32; 4]) -> Self {
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-}
-
-impl From<Geometry> for (u32, u32, u32, u32) {
-    fn from(geometry: Geometry) -> (u32, u32, u32, u32) {
-        (geometry.x, geometry.y, geometry.width, geometry.height)
-    }
-}
-
-impl From<Geometry> for [u32; 4] {
-    fn from(geometry: Geometry) -> [u32; 4] {
-        [geometry.x, geometry.y, geometry.width, geometry.height]
-    }
 }
 
 impl From<HyprWindow> for Geometry {
@@ -69,10 +36,11 @@ pub fn hyprland_impl() -> anyhow::Result<HyprWindow> {
     Ok(output)
 }
 
-pub fn custom_impl(cmd: String) -> anyhow::Result<Geometry> {
-    let words = shell_words::split(cmd.as_str())?;
-    let cmd = &words[0];
-    let args = &words[1..];
+pub fn custom_impl(cmd: &str) -> anyhow::Result<Geometry> {
+    let words = shell_words::split(cmd)?;
+    let Some((cmd, args)) = words.split_first() else {
+        return Err(anyhow::anyhow!("the geometry command is empty"));
+    };
 
     let cmd = Command::new(cmd).args(args).output()?;
     let stdout = String::from_utf8(cmd.stdout)?;
@@ -97,64 +65,33 @@ pub fn custom_impl(cmd: String) -> anyhow::Result<Geometry> {
     })
 }
 
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
-pub enum GeometryMethod {
-    Hyprland,
-    Sway,
-    Kde,
-    Gnome,
-    Unknown,
-    #[default]
-    Auto,
-    #[cfg_attr(feature = "clap", clap(skip))]
-    #[serde(untagged)]
-    Static(Geometry),
-    #[cfg_attr(feature = "clap", clap(skip))]
-    #[serde(untagged)]
-    /// command must output 4 comma seperated numbers like: `x, y, width, height`
-    Command(String),
+fn detect() -> GeometryMethod {
+    let Ok(xdg_current_desktop) = env::var("XDG_CURRENT_DESKTOP") else {
+        return GeometryMethod::Unknown;
+    };
+
+    let xdg_current_desktop = xdg_current_desktop.to_lowercase();
+
+    match xdg_current_desktop.as_str() {
+        "hyprland" => GeometryMethod::Hyprland,
+        "sway" => GeometryMethod::Sway,
+        "kde" => GeometryMethod::Kde,
+        "gnome" => GeometryMethod::Gnome,
+        _ => GeometryMethod::Unknown,
+    }
 }
 
-impl GeometryMethod {
-    pub fn detect() -> GeometryMethod {
-        let Ok(xdg_current_desktop) = env::var("XDG_CURRENT_DESKTOP") else {
-            return Self::Unknown;
-        };
-
-        let xdg_current_desktop = xdg_current_desktop.to_lowercase();
-
-        match xdg_current_desktop.as_str() {
-            "hyprland" => Self::Hyprland,
-            "sway" => Self::Sway,
-            "kde" => Self::Kde,
-            "gnome" => Self::Gnome,
-            _ => Self::Unknown,
+pub fn get_active_window_geometry(method: &GeometryMethod) -> anyhow::Result<Geometry> {
+    match method {
+        GeometryMethod::Auto => get_active_window_geometry(&detect()),
+        GeometryMethod::Hyprland => hyprland_impl().map(Into::into),
+        GeometryMethod::Sway | GeometryMethod::Kde | GeometryMethod::Gnome => {
+            Err(anyhow::anyhow!("Currently Unsupported"))
         }
-    }
-
-    pub fn check_unsupported(&self) -> anyhow::Result<()> {
-        if matches!(self, Self::Hyprland | Self::Command(_) | Self::Static(_)) {
-            return Ok(());
-        };
-
-        Err(anyhow::anyhow!(
-            "Only hyprland is supported currently, try static or command method"
-        ))
-    }
-
-    pub fn get_active_window_geometry(self) -> anyhow::Result<Geometry> {
-        match self {
-            Self::Auto => Self::detect().get_active_window_geometry(),
-            Self::Hyprland => hyprland_impl().map(Into::into),
-            Self::Sway => Err(anyhow::anyhow!("Currently Unsupported")),
-            Self::Kde => Err(anyhow::anyhow!("Currently Unsupported")),
-            Self::Gnome => Err(anyhow::anyhow!("Currently Unsupported")),
-            Self::Unknown => Err(anyhow::anyhow!(
-                "Unknown desktop, try static or command method"
-            )),
-            Self::Static(w) => Ok(w.into()),
-            Self::Command(cmd) => custom_impl(cmd),
-        }
+        GeometryMethod::Unknown => Err(anyhow::anyhow!(
+            "Unknown desktop, try static or command method"
+        )),
+        GeometryMethod::Static(geometry) => Ok(*geometry),
+        GeometryMethod::Command(command) => custom_impl(command),
     }
 }

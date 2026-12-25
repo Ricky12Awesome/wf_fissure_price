@@ -3,17 +3,19 @@ mod game;
 mod logging;
 mod portal;
 
-use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use activation::{Activation, CloseHandle, Overlays};
-use bin::args::{ArgDetectionMethod, ArgShortcutMethod, Args};
+use bin::args::{Args, backend_method};
 use bin::cache::get_items;
+use bin::inventory::Inventory;
 use bin::watcher::{AUTO_CAPTURE_DELAY, ee_log_path, log_watcher};
 use bin::{ShortcutSettings, ShowOverlaySettings, take_screenshot};
-use lib::theme::DEFAULT_THEMES;
+use lib::config::{OverlayMethod, ShortcutMethod};
+use lib::last_seen::LastSeen;
+use lib::theme::DefaultThemes;
 use lib::util::get_scale;
 use lib::wfinfo::Items;
 use log::{debug, error};
@@ -31,21 +33,10 @@ async fn activate(items: Arc<Items>, close_handle: CloseHandle, args: &Args) -> 
         return Ok(());
     }
 
-    let scale = get_scale(&image)?;
-
-    let overlay_theme = args
-        .overlay
-        .theme
-        .map(|t| t.into())
-        .or_else(|| DEFAULT_THEMES.detect_theme(&image, scale))
-        .cloned();
-
-    let detection_theme = match &args.misc.detection_method {
-        // ArgDetectionMethod::Auto => Some(auto_theme("auto", &image)?),
-        ArgDetectionMethod::Overlay => overlay_theme.clone(),
-        ArgDetectionMethod::Default(theme) => Some(theme.deref().clone()),
-        ArgDetectionMethod::Custom(theme) => Some(theme.clone()),
-    };
+    let scale = get_scale(&image)? * args.game_ui_scale;
+    let detection = &args.misc.detection_method;
+    let saved = Inventory::load().and_then(|inventory| inventory.theme);
+    let themes = bin::themes(args.overlay.theme, detection, &image, scale, saved);
 
     let settings = ShowOverlaySettings {
         items,
@@ -53,18 +44,23 @@ async fn activate(items: Arc<Items>, close_handle: CloseHandle, args: &Args) -> 
         margin: args.overlay.margin,
         scale: args.overlay.scale,
         scale_margin: args.overlay.scale_margin,
+        ui_scale: args.game_ui_scale,
+        font: args.game_font.clone(),
         close_handle,
-        method: args.overlay.method.clone().into(),
+        method: backend_method(args.overlay.method),
         save_path: args.output.clone(),
-        detection_theme,
-        overlay_theme,
+        detection_theme: themes.detection.cloned(),
+        overlay_theme: themes.cards.cloned(),
+        on_screen_theme: themes.on_screen.and_then(DefaultThemes::from_theme),
+        // An image isn't necessarily of this game.
+        last_seen: args.image.is_none().then(LastSeen::default_path).flatten(),
     };
 
     bin::activate_overlay(image, &settings).await
 }
 
 async fn run_program(args: Args) -> anyhow::Result<()> {
-    if matches!(args.overlay.method, bin::args::ArgOverlayMethod::Game) {
+    if matches!(args.overlay.method, OverlayMethod::Game) {
         return game::run(args).await;
     }
     let _ocr_session = lib::ocr::OcrSession::default();
@@ -74,7 +70,7 @@ async fn run_program(args: Args) -> anyhow::Result<()> {
     );
     // Register on the main runtime before either the shortcut or screenshot
     // threads can make the first request on ashpd's shared D-Bus connection.
-    if !args.now && matches!(args.shortcut.method, ArgShortcutMethod::Portal) {
+    if !args.now && matches!(args.shortcut.method, ShortcutMethod::Portal) {
         portal::init().await?;
     }
 
@@ -130,10 +126,10 @@ async fn run_program(args: Args) -> anyhow::Result<()> {
         };
 
         match shortcut_args.method {
-            ArgShortcutMethod::Portal => {
+            ShortcutMethod::Portal => {
                 rt.block_on(bin::portal_shortcut(settings, shortcut_callback)) //
             }
-            ArgShortcutMethod::X11 => {
+            ShortcutMethod::X11 => {
                 rt.block_on(bin::x11_shortcut(settings, shortcut_callback)) //
             }
         }

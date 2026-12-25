@@ -4,23 +4,25 @@ pub mod geometry;
 pub mod hud;
 pub mod inventory;
 pub mod overlay;
+pub mod preview;
 mod util;
 pub mod watcher;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::DynamicImage;
+use lib::config::{DetectionMethod, GeometryMethod};
+use lib::last_seen::LastSeen;
 use lib::ocr::reward_image_to_slots_scaled;
-use lib::theme::Theme;
+use lib::theme::{DEFAULT_THEMES, DefaultThemes, Theme};
 use lib::util::{PIXEL_MARGIN_TOP, get_scale};
 use lib::wfinfo::Items;
 use log::{debug, warn};
 use overlay::backend::{OverlayBackend, OverlayMethod, get_backend};
 use overlay::{OverlayAnchor, OverlayConf, OverlayMargin};
 
-use crate::geometry::GeometryMethod;
 use crate::overlay::Overlay;
 
 #[derive(Debug, Clone)]
@@ -130,6 +132,93 @@ pub fn x11_shortcut_parser(
         0 => Err(anyhow::anyhow!("Not enough keys, must be exactly 1")),
         _ => Err(anyhow::anyhow!("Too many keys, must be exactly 1")),
     }
+}
+
+/// Spell a shortcut so that every shortcut source understands it, such as
+/// "Ctrl+Page_Up" for "control+page_up". The Vulkan layer is the strictest one.
+pub fn normalize_shortcut(shortcut: &str) -> anyhow::Result<String> {
+    use x11rb::protocol::xproto::ModMask;
+
+    let (modifiers, key) = x11_shortcut_parser(shortcut)?;
+    let mut modifiers = u16::from(modifiers);
+    let mut name = String::new();
+    for (mask, modifier) in [
+        (ModMask::CONTROL, "Ctrl+"),
+        (ModMask::SHIFT, "Shift+"),
+        (ModMask::M1, "Alt+"),
+        (ModMask::M4, "Super+"),
+    ] {
+        let mask = u16::from(mask);
+        if modifiers & mask != 0 {
+            modifiers &= !mask;
+            name.push_str(modifier);
+        }
+    }
+    anyhow::ensure!(
+        modifiers == 0,
+        "only Ctrl, Shift, Alt and Super can be combined with a key"
+    );
+    name.push_str(match xkbcommon::xkb::keysym_get_name(key).as_str() {
+        "Prior" => "Page_Up",
+        "Next" => "Page_Down",
+        key => key,
+    });
+    Ok(name)
+}
+
+/// The themes to use for an image of Warframe.
+pub struct Themes<'a> {
+    pub cards: Option<&'a Theme>,
+    /// The one to recognize the rewards by.
+    pub detection: Option<&'a Theme>,
+    /// The one that Warframe seems to use.
+    pub on_screen: Option<&'a Theme>,
+}
+
+/// `saved` is the theme in the [`inventory`], which can be outdated. It tells themes
+/// apart that look the same where the theme is detected.
+pub fn themes<'a>(
+    overlay: Option<DefaultThemes>,
+    detection: &'a DetectionMethod,
+    image: &DynamicImage,
+    scale: f32,
+    saved: Option<DefaultThemes>,
+) -> Themes<'a> {
+    let on_screen = DEFAULT_THEMES
+        .detect_theme(image, scale)
+        .map(|theme| match saved {
+            Some(saved) if saved.primary == theme.primary => saved.into(),
+            _ => theme,
+        });
+    let cards = overlay.map(Into::into).or(on_screen);
+    let detection = match detection {
+        DetectionMethod::Auto => on_screen,
+        DetectionMethod::Overlay => cards,
+        DetectionMethod::Default(theme) => Some(&**theme),
+        DetectionMethod::Custom(theme) => Some(theme),
+    };
+    Themes {
+        cards,
+        detection,
+        on_screen,
+    }
+}
+
+/// Tell the settings window about the game. Nothing else depends on it.
+pub fn remember(path: Option<&Path>, change: impl FnOnce(&mut LastSeen)) {
+    if let Some(path) = path
+        && let Err(err) = LastSeen::update(path, change)
+    {
+        debug!("Could not write {}: {err}", path.display());
+    }
+}
+
+/// Identifies WFFP to the desktop, which lists its global shortcuts under it.
+pub const PORTAL_APP_ID: &str = "io.github.Ricky12Awesome.WFFissurePrice";
+
+/// The global shortcut of the theme test, for the one that captures rewards.
+pub fn theme_test_id(shortcut_id: &str) -> String {
+    format!("{shortcut_id}_theme_test")
 }
 
 /// Every modifier state in which a shortcut should fire, as requested first.
@@ -311,7 +400,7 @@ pub async fn take_screenshot(method: GeometryMethod) -> anyhow::Result<DynamicIm
     let captured = start.elapsed();
     let image = image::open(ss.uri().path())?;
     let decoded = start.elapsed();
-    let geometry = method.get_active_window_geometry()?;
+    let geometry = geometry::get_active_window_geometry(&method)?;
     let [x, y, w, h] = geometry.into();
 
     let image = image.crop_imm(x, y, w, h);
@@ -330,8 +419,8 @@ pub async fn extract_reward_image<'a>(
     image: DynamicImage,
     items: &Items,
     theme: Option<&'a Theme>,
+    scale: f32,
 ) -> anyhow::Result<Option<Overlay<'a>>> {
-    let scale = get_scale(&image)?;
     let (items, theme) = reward_image_to_slots_scaled(items, image, theme, scale)?;
 
     if items.iter().all(Option::is_none) {
@@ -357,11 +446,14 @@ pub async fn activate_overlay(
     settings: &ShowOverlaySettings,
 ) -> anyhow::Result<()> {
     let limits = (image.width(), image.height());
-    let Some(overlay) =
-        extract_reward_image(image, &settings.items, settings.detection_theme.as_ref()).await?
-    else {
+    let scale = get_scale(&image)? * settings.ui_scale;
+    let theme = settings.detection_theme.as_ref();
+    let Some(overlay) = extract_reward_image(image, &settings.items, theme, scale).await? else {
         return Ok(());
     };
+    if let Some(theme) = settings.on_screen_theme {
+        remember(settings.last_seen.as_deref(), |seen| seen.saw_theme(theme));
+    }
 
     let overlay = Overlay {
         scale: settings.scale.unwrap_or(overlay.scale),
@@ -379,6 +471,9 @@ pub struct ShowOverlaySettings {
     pub margin: OverlayMargin,
     pub scale: Option<f32>,
     pub scale_margin: bool,
+    /// Warframe's own UI scale, which moves and resizes the rewards
+    pub ui_scale: f32,
+    pub font: Option<PathBuf>,
     /// Set to cancel the overlay at any point. It is never cleared, so every
     /// activation needs a new one.
     pub close_handle: Arc<AtomicBool>,
@@ -386,6 +481,9 @@ pub struct ShowOverlaySettings {
     pub save_path: Option<PathBuf>,
     pub detection_theme: Option<Theme>,
     pub overlay_theme: Option<Theme>,
+    /// Remembered in `last_seen` if rewards are recognized
+    pub on_screen_theme: Option<DefaultThemes>,
+    pub last_seen: Option<PathBuf>,
 }
 
 impl Default for ShowOverlaySettings {
@@ -396,11 +494,15 @@ impl Default for ShowOverlaySettings {
             margin: OverlayMargin::new_top(PIXEL_MARGIN_TOP as i32),
             scale_margin: true,
             scale: None,
+            ui_scale: 1.0,
+            font: None,
             close_handle: Arc::new(AtomicBool::new(false)),
             method: OverlayMethod::Auto,
             save_path: None,
             detection_theme: None,
             overlay_theme: None,
+            on_screen_theme: None,
+            last_seen: None,
         }
     }
 }
@@ -414,7 +516,7 @@ fn show_overlay(
     let panel = hud::render(
         &overlay.items,
         overlay.theme,
-        &hud::load_font(None)?,
+        &hud::load_font(settings.font.as_deref())?,
         scale,
         limits,
     )?;
@@ -486,6 +588,77 @@ mod tests {
             [caps | num],
             "never fires without them"
         );
+    }
+
+    #[test]
+    fn shortcuts_are_spelled_alike() {
+        for (shortcut, expected) in [
+            ("Home", "Home"),
+            ("home", "Home"),
+            ("ctrl+home", "Ctrl+Home"),
+            ("F8+shift+CONTROL", "Ctrl+Shift+F8"),
+            ("logo+alt+A", "Alt+Super+a"),
+            ("Ctrl++", "Ctrl+plus"),
+            ("page_up", "Page_Up"),
+            ("shift+,", "Shift+comma"),
+        ] {
+            assert_eq!(normalize_shortcut(shortcut).unwrap(), expected);
+            assert_eq!(normalize_shortcut(expected).unwrap(), expected);
+        }
+        for shortcut in ["", "Ctrl", "Hoome", "a+b", "Mod3+Home"] {
+            assert!(normalize_shortcut(shortcut).is_err(), "{shortcut}");
+        }
+    }
+
+    #[test]
+    fn card_colors_do_not_have_to_match_warframe() {
+        use lib::theme::DefaultThemes::{Lotus, Stalker};
+
+        let image = DynamicImage::new_rgb8(1920, 1080);
+        let names = |overlay, detection| {
+            let themes = themes(overlay, &detection, &image, 1.0, None);
+            [themes.cards, themes.detection].map(|theme| theme.map(|theme| theme.name.to_string()))
+        };
+        let (lotus, stalker) = (Some("Lotus".to_string()), Some("Stalker".to_string()));
+        let [_, on_screen] = names(None, DetectionMethod::Auto);
+        assert_ne!(on_screen, lotus);
+        assert_eq!(
+            names(Some(Lotus), DetectionMethod::Overlay),
+            [lotus.clone(), lotus.clone()]
+        );
+        assert_eq!(
+            names(Some(Lotus), DetectionMethod::Auto),
+            [lotus.clone(), on_screen.clone()]
+        );
+        assert_eq!(
+            names(Some(Lotus), DetectionMethod::Default(Stalker)),
+            [lotus, stalker]
+        );
+        assert_eq!(
+            names(None, DetectionMethod::Overlay),
+            [on_screen.clone(), on_screen]
+        );
+    }
+
+    #[test]
+    fn themes_that_look_the_same_are_told_apart_by_the_saved_one() {
+        use image::{Rgb, RgbImage};
+        use lib::theme::DefaultThemes::{Conquera, Legacy, Lotus};
+
+        let detect = |color, saved| {
+            let image = RgbImage::from_pixel(1920, 1080, Rgb(color)).into();
+            let themes = themes(None, &DetectionMethod::Overlay, &image, 1.0, saved);
+            assert_eq!(themes.on_screen, themes.cards);
+            assert_eq!(themes.on_screen, themes.detection);
+            themes.on_screen.and_then(DefaultThemes::from_theme)
+        };
+        let white = [255; 3];
+        assert_eq!(detect(white, None), Some(Conquera));
+        assert_eq!(detect(white, Some(Legacy)), Some(Legacy));
+        assert_eq!(detect(white, Some(Lotus)), Some(Conquera), "outdated");
+        let corpus = [0x23, 0xc9, 0xf5];
+        let expected = Some(DefaultThemes::Corpus);
+        assert_eq!(detect(corpus, Some(Legacy)), expected, "outdated");
     }
 
     #[test]

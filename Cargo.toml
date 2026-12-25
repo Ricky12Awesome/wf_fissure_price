@@ -14,6 +14,9 @@ palette = "0.7"
 levenshtein = "1.0"
 serde_json = "1.0"
 serde-aux = "4.7"
+toml = "0.9.8"
+toml_edit = "0.23"
+tempfile = "3"
 # rustls avoids linking the system OpenSSL, whose major version varies by distro.
 reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "rustls-tls-native-roots", "system-proxy"] }
 
@@ -40,6 +43,10 @@ wayland-protocols-wlr = { version = "0.3.9", features = ["client"] }
 wayland-client = "0.31"
 wayland-egl = "0.32"
 
+# Gui
+# Selects the matching GPUI release itself, so don't add a separate gpui dependency.
+gpui-kit = "1.1"
+
 # X11 Deps
 x11rb = "0.13.2"
 xkbcommon = "0.9.0"
@@ -62,4 +69,4 @@ dirs = { workspace = true }
 [features]
 
 [workspace]
-members = ["bin", "cli", "lib", "overlay"]
+members = ["bin", "cli", "gui", "lib", "overlay"]

@@ -13,21 +13,24 @@ use palette::encoding::{FromLinear, IntoLinear};
 use palette::{FromColor, Hsl, Srgb};
 
 use crate::inventory::{Inventory, Status};
+use crate::overlay::{OverlayAnchor, OverlayMargin};
 
 pub fn load_font(custom: Option<&Path>) -> anyhow::Result<FontArc> {
-    let candidates = if let Some(path) = custom {
-        vec![path.to_owned()]
-    } else {
-        vec![
-            "/usr/share/fonts/TTF/DejaVuSans.ttf".into(),
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
-            "/usr/share/fonts/dejavu/DejaVuSans.ttf".into(),
-            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf".into(),
-        ]
-    };
-    for path in candidates {
-        if let Ok(bytes) = fs::read(&path) {
-            return FontArc::try_from_vec(bytes).context("invalid HUD font");
+    let load = |bytes| FontArc::try_from_vec(bytes).context("not a TrueType/OpenType font");
+    if let Some(path) = custom {
+        return fs::read(path)
+            .map_err(Into::into)
+            .and_then(load)
+            .with_context(|| format!("could not use the HUD font {}", path.display()));
+    }
+    for path in [
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+    ] {
+        if let Ok(bytes) = fs::read(path) {
+            return load(bytes);
         }
     }
     bail!("no HUD font found; set --game-font to a TrueType/OpenType font")
@@ -98,7 +101,7 @@ pub fn text_width(font: &FontArc, text: &str, size: f32) -> f32 {
 
 const WIDTH: f32 = lib::util::PIXEL_SINGLE_REWARD_WIDTH;
 const HEIGHT: f32 = 256.0;
-type Color = [u8; 3];
+pub type Color = [u8; 3];
 const GREEN: Color = [111, 225, 175];
 const SILVER: Color = [120, 135, 154];
 
@@ -106,17 +109,19 @@ fn mix(a: Color, b: Color, weight: f32) -> Color {
     std::array::from_fn(|i| (a[i] as f32 * (1.0 - weight) + b[i] as f32 * weight).round() as u8)
 }
 
+/// The colors that cards have in a theme.
 #[derive(Clone, Copy)]
-struct CardPalette {
-    accent: Color,
-    panel: Color,
+pub struct CardPalette {
+    pub accent: Color,
+    pub panel: Color,
     best_panel: Color,
     inset: Color,
     row: Color,
     tile: Color,
     highlight: Color,
-    label: Color,
-    value: Color,
+    /// Readable on `panel`, like `value`.
+    pub label: Color,
+    pub value: Color,
 }
 
 fn rgb(color: Hsl) -> Color {
@@ -140,7 +145,7 @@ fn readable(mut color: Hsl, background: Color, light_panel: bool) -> Color {
 }
 
 impl CardPalette {
-    fn new(theme: &Theme) -> Self {
+    pub fn new(theme: &Theme) -> Self {
         // The theme catalog contains foreground colors only. Equinox's panels
         // and alternating rows are sampled from the Customize UI Theme screen.
         let light = matches!(theme.name.as_ref(), "Tenno" | "Orokin");
@@ -494,6 +499,18 @@ pub fn render(
     )
 }
 
+/// The scale, width and height of a panel with this many cards. It's scaled
+/// down if it doesn't fit.
+pub fn panel_size(cards: usize, scale: f32, limits: (u32, u32)) -> (f32, u32, u32) {
+    let row = WIDTH * cards as f32;
+    let scale = scale
+        .min(limits.0 as f32 / row)
+        .min(limits.1 as f32 / HEIGHT);
+    let width = (row * scale).round().max(1.0) as u32;
+    let height = (HEIGHT * scale).round().max(1.0) as u32;
+    (scale, width, height)
+}
+
 pub fn render_with_inventory(
     rewards: &[Option<Item>],
     theme: &Theme,
@@ -506,12 +523,7 @@ pub fn render_with_inventory(
         !rewards.is_empty() && scale.is_finite() && scale > 0.0 && scale <= 12.0,
         "invalid HUD scale or slot count"
     );
-    let row = WIDTH * rewards.len() as f32;
-    let scale = scale
-        .min(limits.0 as f32 / row)
-        .min(limits.1 as f32 / HEIGHT);
-    let width = (row * scale).round().max(1.0) as u32;
-    let height = (HEIGHT * scale).round().max(1.0) as u32;
+    let (scale, width, height) = panel_size(rewards.len(), scale, limits);
     ensure!(
         u64::from(width) * u64::from(height) <= 4_194_304,
         "HUD exceeds 4 megapixels; reduce --overlay-scale"
@@ -541,10 +553,58 @@ pub fn render_with_inventory(
     Ok(panel)
 }
 
+/// Where a panel's top left corner goes in the frame.
+pub fn position(
+    anchor: OverlayAnchor,
+    frame: (u32, u32),
+    panel: (u32, u32),
+    margin: OverlayMargin,
+) -> (u32, u32) {
+    let (fw, fh) = (frame.0 as i64, frame.1 as i64);
+    let (w, h) = (panel.0 as i64, panel.1 as i64);
+    let x = match anchor {
+        OverlayAnchor::TopLeft | OverlayAnchor::CenterLeft | OverlayAnchor::BottomLeft => {
+            i64::from(margin.left)
+        }
+        OverlayAnchor::TopRight | OverlayAnchor::CenterRight | OverlayAnchor::BottomRight => {
+            fw - w - i64::from(margin.right)
+        }
+        _ => (fw - w) / 2 + i64::from(margin.left) - i64::from(margin.right),
+    };
+    let y = if anchor.is_top() {
+        i64::from(margin.top)
+    } else if anchor.is_bottom() {
+        fh - h - i64::from(margin.bottom)
+    } else {
+        (fh - h) / 2 + i64::from(margin.top) - i64::from(margin.bottom)
+    };
+    (
+        x.clamp(0, (fw - w).max(0)) as u32,
+        y.clamp(0, (fh - h).max(0)) as u32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lib::theme::{DEFAULT_THEMES, DefaultThemes};
+
+    #[test]
+    fn margins_are_physical_and_clamped_to_game_frame() {
+        let margin = OverlayMargin::new(20, 10, 5, 30);
+        assert_eq!(
+            position(OverlayAnchor::TopCenter, (3840, 2160), (1920, 240), margin),
+            (980, 20)
+        );
+        assert_eq!(
+            position(OverlayAnchor::BottomRight, (1920, 1080), (960, 120), margin),
+            (950, 955)
+        );
+        assert_eq!(
+            position(OverlayAnchor::TopLeft, (100, 100), (100, 100), margin),
+            (0, 0)
+        );
+    }
 
     #[test]
     fn equinox_matches_menu_colors() {

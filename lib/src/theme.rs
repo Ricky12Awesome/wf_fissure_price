@@ -15,9 +15,10 @@ use crate::util::{
 fn deserialize_hex_str<'de, D: serde::de::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Hsl, D::Error> {
-    let hex = <&str>::deserialize(deserializer)?;
+    // Not `&str`: only some formats can lend their input.
+    let hex = String::deserialize(deserializer)?;
 
-    Srgb::from_str(hex)
+    Srgb::from_str(&hex)
         .map_err(serde::de::Error::custom)
         .map(Srgb::<u8>::into_format)
         .map(Srgb::<f32>::into_color)
@@ -27,7 +28,7 @@ fn serialize_hex_str<S: serde::Serializer>(t: &Hsl, serializer: S) -> Result<S::
     let rgb: Srgb<f32> = t.into_format().into_color();
     let rgb: Srgb<u8> = rgb.into_format();
     let (r, g, b) = rgb.into_components();
-    let hex = format!("#{:x}{:x}{:x}", r, g, b);
+    let hex = format!("#{r:02x}{g:02x}{b:02x}");
 
     serializer.serialize_str(&hex)
 }
@@ -121,6 +122,7 @@ pub struct Theme {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "kebab-case")]
 #[repr(usize)]
 pub enum DefaultThemes {
     #[cfg_attr(feature = "clap", clap(aliases = &["0"]))]
@@ -161,6 +163,35 @@ pub enum DefaultThemes {
     Vitruvian = 17,
     #[cfg_attr(feature = "clap", clap(aliases = &["18"]))]
     ZephyrHarrier = 18,
+}
+
+impl DefaultThemes {
+    pub const ALL: [Self; 19] = [
+        Self::Baruuk,
+        Self::Conquera,
+        Self::Corpus,
+        Self::DarkLotus,
+        Self::Deadlock,
+        Self::Equinox,
+        Self::Fortuna,
+        Self::Grineer,
+        Self::HighContrast,
+        Self::Legacy,
+        Self::Lotus,
+        Self::LunarRenewal,
+        Self::Nidus,
+        Self::Orokin,
+        Self::Pom2,
+        Self::Stalker,
+        Self::Tenno,
+        Self::Vitruvian,
+        Self::ZephyrHarrier,
+    ];
+
+    /// `None` for a custom theme.
+    pub fn from_theme(theme: &Theme) -> Option<Self> {
+        Self::ALL.into_iter().find(|default| **default == *theme)
+    }
 }
 
 impl From<DefaultThemes> for &Theme {
