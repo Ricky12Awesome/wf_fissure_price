@@ -215,6 +215,20 @@ def game(fixture):
     append_log("ProjectionRewardChoice.lua: Selection countdown done", "ProjectionRewardChoice.lua: Relic reward screen shut down")
     wait_for(lambda: not hud_path.exists() and not capture_request(), "reward selection closes HUD")
 
+    # The game buffers its log, so the end of the selection can be reported seconds
+    # late. The HUD must not stay up until then, covering the next relic selection.
+    append_log(
+        "100.000 Script [Info]: ProjectionRewardChoice.lua: Got rewards",
+        "112.000 Net [Info]: the newest line dates this block",
+    )
+    request = wait_for(capture_request, "capture from a late block")
+    send_reward_frame(request)
+    wait_for(lambda: not hud_path.exists() and not capture_request(), "close without a log entry")
+    append_log(
+        "115.000 Script [Info]: ProjectionRewardChoice.lua: Selection countdown done",
+        "115.000 Script [Info]: ProjectionRewardChoice.lua: Relic reward screen shut down",
+    )
+
     # Selection can close while the deliberate delay is still running.
     append_log("ProjectionRewardChoice.lua: Got rewards")
     time.sleep(0.2)

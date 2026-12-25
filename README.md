@@ -175,8 +175,10 @@ reward screen to appear; hotkey activation skips that delay.
 The delay starts at `ProjectionRewardChoice.lua: Got rewards`, when reward data
 is ready. Generic countdown expiration/closure and early UI-creation messages
 do not trigger or dismiss the HUD. Reward selection completion, force-close, or
-screen shutdown closes it. Duplicate markers are ignored and batched transitions
-are processed in log order. In game mode, selection close and manual shortcuts
+screen shutdown closes it. The game writes its log in blocks, so those entries can
+be several seconds late; the HUD therefore also closes 15 seconds after the rewards
+appeared, when the game's own countdown ends. Duplicate markers are ignored and
+batched transitions are processed in log order. In game mode, selection close and manual shortcuts
 cancel a pending delayed activation; the delay does not block log watching.
 The watcher also handles logs/directories created after startup and periodically
 checks appended lines if filesystem notifications are missed.
