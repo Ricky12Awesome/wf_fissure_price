@@ -15,5 +15,7 @@ filtered_items.json
 !lib/tests/fixtures/deadlock-b-header.png
 !lib/tests/fixtures/deadlock-c-header.png
 !lib/tests/fixtures/lotus-header.png
+!lib/tests/fixtures/fissure-rewards-title.png
+!lib/tests/fixtures/fissure-relics-title.png
 .idea
 !assets/reward-icons.png

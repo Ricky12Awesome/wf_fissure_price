@@ -220,6 +220,8 @@ wffp-hud %command%
 wffp-hud --shortcut-trigger Ctrl+Home --overlay-theme legacy %command%
 # With debug logging to a file:
 wffp-hud --verbose --log /tmp/wffp.log -- %command%
+# When rewards are not detected, with pictures of what was read:
+wffp-hud --debug-dir /tmp/wffp-debug -- %command%
 ```
 
 For a native Vulkan executable:
@@ -248,7 +250,16 @@ finishes). Cancellation and capture errors also restore it. A 250 ms watchdog
 restores it if rendering pauses; capture proceeds normally when hiding is
 unavailable or times out. Native Wayland surfaces currently have no cursor-hiding
 implementation. Desktop screenshot-portal capture is unchanged.
-The EE.log watcher also triggers capture/close. It finds the log through
+Rewards are also captured without the shortcut. Twice a second, the layer samples the
+title in the upper-left corner from the game's own frame, and four times a second while
+the reward screen is open. When the title is `VOID FISSURE/REWARDS`, WFFP reads the
+rewards one second later, and again every half second while no name is readable. If only
+some names are readable, it shows their prices and reads the rest again up to three
+times. The HUD closes when the title is gone. If you close it yourself, it stays closed
+for that screen.
+
+EE.log is the second source, in case the title is unreadable. The EE.log watcher also
+triggers capture/close. It finds the log through
 `STEAM_COMPAT_DATA_PATH`, which Steam sets for launch commands in any library,
 and otherwise looks in the default Steam library. Use `--ee-log FILE` to choose
 the log yourself, for example in desktop mode with the game on another drive.
@@ -257,8 +268,10 @@ reward screen to appear; hotkey activation skips that delay.
 The delay starts at `ProjectionRewardChoice.lua: Got rewards`, when reward data
 is ready. Generic countdown expiration/closure and early UI-creation messages
 do not trigger or dismiss the HUD. Reward selection completion, force-close, or
-screen shutdown closes it. Duplicate markers are ignored and batched transitions
-are processed in log order. In game mode, selection close and manual shortcuts
+screen shutdown closes it. The game writes its log in blocks, so those entries can
+be several seconds late; the HUD therefore also closes 15 seconds after the rewards
+appeared, when the game's own countdown ends. Duplicate markers are ignored and
+batched transitions are processed in log order. In game mode, selection close and manual shortcuts
 cancel a pending delayed activation; the delay does not block log watching.
 The watcher also handles logs/directories created after startup and periodically
 checks appended lines if filesystem notifications are missed.
@@ -302,6 +315,23 @@ Debug logs include screenshot portal/decode time in desktop mode, GPU readback
 and conversion/write time in game mode, and filtering, OCR, matching and HUD
 processing times. Both reward and theme-test recognition reuse the initialized
 Tesseract engine across activations; the first recognition includes model loading.
+
+`--debug-dir DIR` collects what is needed to find out why the HUD did not appear, or
+appeared at the wrong time. It implies `--verbose`, writes the log to `DIR/wffp.log`
+unless `--log` is set, and in game mode saves up to 500 pictures per run:
+
+- `*-capture-REQUEST-RESULT.png` is a frame the rewards were read from. `RESULT` is
+  how many names were readable, for example `3of4`, or `unreadable`. To repeat the
+  recognition, run `wffp-cli --now --image PICTURE --output cards.png --verbose`.
+- `*-titles-closed.png` has the titles sampled during up to a minute, with the newest at
+  the bottom, from when a reward screen closed.
+- `*-titles-missed.png` has the same from when EE.log reported a reward screen whose
+  title was not recognized.
+
+The log names every picture when it is saved, along with why captures were started,
+skipped, repeated and cancelled, and how late EE.log reported each event. The pictures
+contain only the title and the row with the reward names, but the title is next to the
+avatars of you and your squad.
 
 All capture dimensions and HUD positions use physical swapchain pixels, avoiding
 Wayland/X11 desktop scaling factors. `--game-ui-scale` adjusts the reward UI
@@ -413,6 +443,7 @@ ultrawide resolutions. The compact `WFF2` frame message carries original frame
 dimensions/request, a region count, and each region's x/y/width/height followed by
 packed RGBA pixels. The CLI also accepts full-frame `WFF1` messages from older layers.
 Rebuild/install both the CLI and layer with `scripts/install-hud` to enable region capture.
-Capture still performs a synchronized readback on activation. The current layer
-waits for its own GPU work before releasing transient resources; this can add
-frame latency while visible. Queues without compute support use a CPU compositor.
+The game does not wait for this work: a capture is handed over by the first frame
+presented after the GPU finishes it. HUD pixels are read and uploaded only when they
+change, and GPU resources are reused per swapchain image until the HUD closes.
+Queues without compute support use a CPU compositor, which does wait for the GPU.

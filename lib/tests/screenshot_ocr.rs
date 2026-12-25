@@ -221,3 +221,20 @@ fn header_sampling_ignores_avatar_colors_and_moving_backgrounds() {
         assert!(report.distance <= 3, "{report:?}");
     }
 }
+
+#[test]
+fn tells_the_reward_screen_from_the_relic_selection_by_its_title() {
+    let title = |png: &[u8], height: f32| {
+        let header = image::load_from_memory(png).unwrap().to_rgb8();
+        lib::ocr::screen_title(&header, height / 2.0 / 1080.0).unwrap()
+    };
+    let rewards = title(include_bytes!("fixtures/fissure-rewards-title.png"), 1440.0);
+    assert!(lib::ocr::is_reward_title(&rewards), "{rewards:?}");
+    let relics = title(include_bytes!("fixtures/fissure-relics-title.png"), 1125.0);
+    assert!(relics.contains("SELECT"), "{relics:?}");
+    assert!(!lib::ocr::is_reward_title(&relics), "{relics:?}");
+    assert_eq!(
+        lib::ocr::screen_title(&image::RgbImage::new(340, 24), 0.5).unwrap(),
+        ""
+    );
+}

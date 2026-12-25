@@ -24,3 +24,8 @@ menu tile is not used as evidence by the detector.
 `zephyr-hdr-header.png`, `stalker-hdr-header.png`, and `pom2-hdr-header.png`
 retain the scaled top header and a small UI reference color patch from their
 provided 2000×1125 HDR screenshots. All other pixels are masked black.
+
+`fissure-rewards-title.png` and `fissure-relics-title.png` are the titles of the reward
+screen and the relic selection as the Vulkan layer samples them: every second pixel of a
+2560×1440 and a 2000×1125 frame. The avatars before the title are masked black. The
+translucent reward title is the least readable one of the available screenshots.

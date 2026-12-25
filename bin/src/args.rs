@@ -297,6 +297,15 @@ pub struct Args {
     /// Write logs to FILE
     pub log: Option<PathBuf>,
 
+    #[cfg_attr(feature = "clap", clap(long, value_name = "DIR"))]
+    #[serde(skip)]
+    /// Collect everything needed to find out why rewards were not detected
+    ///
+    /// Implies --verbose and writes the log to DIR/wffp.log unless --log is set.
+    /// The game HUD also saves pictures of the parts of the screen it read: the title,
+    /// including your squad's avatars next to it, and the reward names.
+    pub debug_dir: Option<PathBuf>,
+
     #[cfg_attr(feature = "clap", clap(long, default_value = "1", value_parser = parse_ui_scale))]
     /// Warframe UI scale multiplier, independent of render resolution and desktop scaling
     pub game_ui_scale: f32,
@@ -415,6 +424,20 @@ impl Args {
         match slf.read_config() {
             Ok(config) => slf.apply_config(&matches, config),
             Err(err) => Self::error(clap::error::ErrorKind::InvalidValue, err),
+        }
+
+        if let Some(dir) = &slf.debug_dir {
+            if let Err(error) = std::fs::create_dir_all(dir) {
+                Self::error(
+                    clap::error::ErrorKind::Io,
+                    format!(
+                        "could not create debug directory {}: {error}",
+                        dir.display()
+                    ),
+                );
+            }
+            slf.verbose = true;
+            slf.log.get_or_insert_with(|| dir.join("wffp.log"));
         }
 
         slf
@@ -773,6 +796,17 @@ mod tests {
         assert_eq!(
             args.command,
             ["game", "--test-shortcut-trigger", "F9"].map(std::ffi::OsString::from)
+        );
+    }
+
+    #[test]
+    fn debug_directory_belongs_to_the_hud_not_the_game() {
+        let args = Args::try_parse_from(["wffp-cli", "--debug-dir", "a b", "game", "--debug-dir"])
+            .unwrap();
+        assert_eq!(args.debug_dir, Some(PathBuf::from("a b")));
+        assert_eq!(
+            args.command,
+            ["game", "--debug-dir"].map(std::ffi::OsString::from)
         );
     }
 

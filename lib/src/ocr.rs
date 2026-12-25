@@ -223,17 +223,16 @@ fn header_theme_candidates(primary: Rgb<u8>, secondary: Rgb<u8>) -> Vec<String> 
     candidates
 }
 
-/// Recognize only the title after the '+' and identify its primary/accent text
-/// colors. OCR validates the menu text; it is not a vote for a particular theme.
-pub fn detect_header_theme(image: &DynamicImage, scale: f32) -> crate::Result<HeaderDetection> {
-    let _session = OcrSession::default();
-    let start = Instant::now();
-    let header = header_crop(image, scale)
-        .ok_or(crate::Error::InvalidImageFormat)?
-        .to_rgb8();
+struct HeaderText {
+    primary: Option<Rgb<u8>>,
+    secondary: Option<Rgb<u8>>,
+    text: String,
+}
+
+fn read_header(header: &RgbImage, scale: f32) -> crate::Result<HeaderText> {
     let split = header.width() * 3 / 4;
-    let primary = header_text_color(&header, 0, split, scale);
-    let secondary = header_text_color(&header, split, header.width(), scale);
+    let primary = header_text_color(header, 0, split, scale);
+    let secondary = header_text_color(header, split, header.width(), scale);
     let mut filtered = header.clone();
     for pixel in filtered.pixels_mut() {
         *pixel = if [primary, secondary]
@@ -251,6 +250,52 @@ pub fn detect_header_theme(image: &DynamicImage, scale: f32) -> crate::Result<He
     } else {
         String::new()
     };
+    Ok(HeaderText {
+        primary,
+        secondary,
+        text,
+    })
+}
+
+/// Read the title of any screen from its header alone. Empty, without running OCR,
+/// if nothing in the header looks like lettering.
+pub fn screen_title(header: &RgbImage, scale: f32) -> crate::Result<String> {
+    Ok(read_header(header, scale)?.text)
+}
+
+/// Whether a title is "VOID FISSURE/REWARDS". The first half is often misread, because
+/// its color is close to the scenery behind it, so most of the evidence is in the second
+/// half. That is also what tells it apart from the title of the relic selection.
+pub fn is_reward_title(title: &str) -> bool {
+    let letters: String = title
+        .chars()
+        .filter_map(|c| match c {
+            '0' => Some('O'),
+            '1' => Some('I'),
+            c => c.is_ascii_alphabetic().then(|| c.to_ascii_uppercase()),
+        })
+        .collect();
+    let ends_with = |end: usize, text: &str, errors: usize| {
+        (text.len() - errors..=end.min(text.len() + errors))
+            .any(|length| levenshtein::levenshtein(text, &letters[end - length..end]) <= errors)
+    };
+    (1..=letters.len())
+        .any(|end| ends_with(end, "REWARDS", 2) && ends_with(end, "VOIDFISSUREREWARDS", 6))
+}
+
+/// Recognize only the title after the '+' and identify its primary/accent text
+/// colors. OCR validates the menu text; it is not a vote for a particular theme.
+pub fn detect_header_theme(image: &DynamicImage, scale: f32) -> crate::Result<HeaderDetection> {
+    let _session = OcrSession::default();
+    let start = Instant::now();
+    let header = header_crop(image, scale)
+        .ok_or(crate::Error::InvalidImageFormat)?
+        .to_rgb8();
+    let HeaderText {
+        primary,
+        secondary,
+        text,
+    } = read_header(&header, scale)?;
     let expected = normalize_string("CUSTOMIZE UI THEME/THEME").to_ascii_uppercase();
     let distance =
         levenshtein::levenshtein(&expected, &normalize_string(&text).to_ascii_uppercase());
@@ -549,5 +594,36 @@ mod tests {
             );
         }
         assert!(header_theme_candidates(Rgb([0; 3]), Rgb([0; 3])).is_empty());
+    }
+
+    #[test]
+    fn reward_titles_survive_misread_letters_but_other_screens_do_not_match() {
+        for title in [
+            "VOID FISSURE/REWARDS",
+            "+ VOID FISSURE/REWARDS",
+            "OID FISSURE/REWARDS _",
+            "~ VO1D FlSSURE REVVARDS",
+            "FISSUREREWARD",
+            // Read from real screens with a translucent title.
+            "BEV0ID RINSUEEY REWARDS",
+            "EEV0ID FINSUBBY/REWARDS",
+            "STV 04 RISSURE/REWARDS",
+        ] {
+            assert!(is_reward_title(title), "{title}");
+        }
+        for title in [
+            "",
+            "REWARDS",
+            "VOID FISSURE",
+            "VOID FISSURE/SELECT RELIC",
+            "FISSURE/SELECT RI",
+            "L VOID FISSURE/SELECT RE",
+            "MISSION REWARDS",
+            "INVASION/REWARDS",
+            "CUSTOMIZE UI THEME/THEME",
+            "ÉÈ",
+        ] {
+            assert!(!is_reward_title(title), "{title}");
+        }
     }
 }

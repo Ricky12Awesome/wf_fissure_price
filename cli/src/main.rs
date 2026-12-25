@@ -136,18 +136,23 @@ async fn run_program(args: Args) -> anyhow::Result<()> {
     });
 
     let watcher = std::thread::spawn(move || {
-        log_watcher(
+        let result = log_watcher(
             file,
             || match overlays.schedule() {
                 Some(activation) => capture(activation, AUTO_CAPTURE_DELAY),
                 None => debug!("Already active, ignoring automatic trigger"),
             },
             || overlays.close(),
-        )
+        );
+
+        // Report it now: the shortcut keeps the program running without this thread.
+        if let Err(err) = result {
+            error!("Automatic capture stopped, the shortcut still works: {err:#}");
+        }
     });
 
     shortcut.join().unwrap()?;
-    watcher.join().unwrap()?;
+    watcher.join().unwrap();
 
     Ok(())
 }

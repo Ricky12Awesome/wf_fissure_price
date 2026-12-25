@@ -41,6 +41,9 @@ fn resolve_ee_log(
 
 pub const AUTO_CAPTURE_DELAY: Duration = Duration::from_millis(1500);
 
+/// How long the game shows the rewards, no matter how quickly the squad chooses.
+const SELECTION_TIME: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewardEvent {
     Ready,
@@ -88,6 +91,22 @@ impl RewardLog {
         });
         Some(event)
     }
+
+    /// The selection time is over. The game's own report, which can be several
+    /// seconds late, is ignored afterwards.
+    fn expire(&mut self) -> Option<RewardEvent> {
+        (self.state == Some(RewardEvent::Ready)).then(|| {
+            self.state = Some(RewardEvent::Closed);
+            RewardEvent::Selected
+        })
+    }
+}
+
+/// Seconds since the game started, from the beginning of an EE.log line.
+fn game_time(line: &str) -> Option<f64> {
+    let (time, message) = line.strip_prefix('!').unwrap_or(line).split_once(' ')?;
+    // Messages can continue on lines of their own, which may start with a number.
+    message.contains(" [").then(|| time.parse().ok())?
 }
 
 pub fn log_watcher(
@@ -124,6 +143,7 @@ pub fn watch_events(file: impl AsRef<Path>, emit: impl Fn(RewardEvent)) -> anyho
     let mut watching = false;
     let mut warned = false;
     let mut poll_at = Instant::now() + interval;
+    let mut closes_at: Option<Instant> = None;
     loop {
         if !watching && parent.is_dir() {
             match watcher.watch(parent, RecursiveMode::NonRecursive) {
@@ -135,14 +155,15 @@ pub fn watch_events(file: impl AsRef<Path>, emit: impl Fn(RewardEvent)) -> anyho
                 Err(_) => {}
             }
         }
-        match rx.recv_timeout(poll_at.saturating_duration_since(Instant::now())) {
+        let wake_at = closes_at.map_or(poll_at, |at| at.min(poll_at));
+        match rx.recv_timeout(wake_at.saturating_duration_since(Instant::now())) {
             Ok(Ok(event)) => {
                 let relevant = event.paths.iter().any(|event_path| event_path == &path)
                     && matches!(
                         event.kind,
                         EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
                     );
-                if !relevant && Instant::now() < poll_at {
+                if !relevant && Instant::now() < wake_at {
                     continue;
                 }
                 #[cfg(not(unix))]
@@ -165,11 +186,28 @@ pub fn watch_events(file: impl AsRef<Path>, emit: impl Fn(RewardEvent)) -> anyho
             }
             emit(RewardEvent::MissionReset);
             rewards = RewardLog::default();
+            closes_at = None;
         }
         // Preserve log order, even when several transitions arrive in one write.
         for line in lines {
             if let Some(event) = rewards.event(&line) {
-                debug!("EE.log reward event: {event:?} (offset {})", tail.pos);
+                let age = tail.age(&line);
+                debug!(
+                    "EE.log reward event: {event:?} (offset {}, logged {:.1} s ago)",
+                    tail.pos,
+                    age.as_secs_f64()
+                );
+                closes_at = (event == RewardEvent::Ready)
+                    .then(|| Instant::now() + SELECTION_TIME.saturating_sub(age));
+                emit(event);
+            }
+        }
+        // The game writes its log in blocks, so the end of the selection only shows up
+        // once enough was logged after it, often when the next relic is being chosen.
+        if closes_at.is_some_and(|at| Instant::now() >= at) {
+            closes_at = None;
+            if let Some(event) = rewards.expire() {
+                debug!("Reward selection time is over: {event:?}");
                 emit(event);
             }
         }
@@ -180,6 +218,8 @@ pub fn watch_events(file: impl AsRef<Path>, emit: impl Fn(RewardEvent)) -> anyho
 struct LogTail {
     pos: u64,
     revision: u64,
+    /// Game time of the newest line, even if the rest of it is not written yet.
+    written: Option<f64>,
     #[cfg(unix)]
     identity: Option<(u64, u64)>,
 }
@@ -188,10 +228,20 @@ impl LogTail {
     fn reset(&mut self) {
         self.pos = 0;
         self.revision = self.revision.wrapping_add(1);
+        self.written = None;
         #[cfg(unix)]
         {
             self.identity = None;
         }
+    }
+
+    /// How long ago the game logged a line that was just read. A block is written as
+    /// soon as it is full, so its newest line is from about now.
+    fn age(&self, line: &str) -> Duration {
+        self.written
+            .zip(game_time(line))
+            .and_then(|(now, then)| Duration::try_from_secs_f64(now - then).ok())
+            .unwrap_or_default()
     }
 
     fn at_end(path: &Path) -> anyhow::Result<Self> {
@@ -238,10 +288,13 @@ impl LogTail {
         if metadata.len() < self.pos {
             self.pos = 0;
             self.revision = self.revision.wrapping_add(1);
+            self.written = None;
         }
         file.seek(SeekFrom::Start(self.pos))?;
         let mut appended = Vec::new();
         file.read_to_end(&mut appended)?;
+        let newest = String::from_utf8_lossy(&appended);
+        self.written = newest.lines().rev().find_map(game_time).or(self.written);
         // Leave a partial final line for the next event rather than losing a
         // trigger split across two writes. Invalid UTF-8 must not stop watching.
         let complete = appended
@@ -369,6 +422,54 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn expired_selection_ignores_the_late_report_and_allows_the_next_one() {
+        let mut log = RewardLog::default();
+        assert_eq!(log.expire(), None);
+        assert_eq!(
+            reward_events(&mut log, &["ProjectionRewardChoice.lua: Got rewards"]),
+            [RewardEvent::Ready]
+        );
+        assert_eq!(log.expire(), Some(RewardEvent::Selected));
+        assert_eq!(log.expire(), None);
+        assert_eq!(
+            reward_events(
+                &mut log,
+                &[
+                    "ProjectionRewardChoice.lua: Selection countdown done",
+                    "ProjectionRewardChoice.lua: Relic reward screen shut down",
+                    "ProjectionRewardChoice.lua: Reward choice force closed",
+                    "ProjectionRewardChoice.lua: Got rewards",
+                ]
+            ),
+            [RewardEvent::Ready]
+        );
+    }
+
+    #[test]
+    fn age_of_a_line_comes_from_the_newest_line_in_its_block() {
+        let path = temp_file();
+        let mut tail = LogTail::at_end(&path).unwrap();
+        let mut age = |appended: &str| {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut file, appended.as_bytes()).unwrap();
+            let lines = tail.read_lines(&path).unwrap();
+            let ready = lines.iter().find(|line| line.ends_with("Got rewards"));
+            tail.age(ready.unwrap()).as_secs_f64()
+        };
+        let ready = "Script [Info]: ProjectionRewardChoice.lua: Got rewards\n";
+        // A block usually ends within a line, here before and after its category.
+        assert_eq!(age(&format!("100.500 {ready}!112.750 Sys [Inf")), 12.25);
+        assert_eq!(age(&format!("o]: end\n200.000 {ready}201.5")), 0.0);
+        // Not every number is a time, and lines without one count as current.
+        assert_eq!(
+            age(&format!("00 Sys [Info]: list:\n900.000 Example\n202.000 {ready}7.5 items\n")),
+            0.0
+        );
+        assert_eq!(age(ready), 0.0);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
