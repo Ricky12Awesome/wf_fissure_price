@@ -343,6 +343,27 @@ impl Items {
     }
 
     pub fn find_item(&self, item_name: &str) -> Option<Item> {
+        if let Some(item) = self.match_item(item_name, false) {
+            return Some(item);
+        }
+        // The artwork behind a name can read as a few characters in front of it. The
+        // name itself must be exact then. A word or number could belong to an item that
+        // is not known yet, or to a quantity.
+        let mut text = item_name.trim();
+        while let Some((noise, name)) = text.split_once(char::is_whitespace) {
+            let word = noise.len() >= 3 && noise.chars().all(char::is_alphabetic);
+            if word || noise.contains(|c: char| c.is_ascii_digit()) {
+                break;
+            }
+            text = name.trim_start();
+            if let Some(item) = self.match_item(text, true) {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    fn match_item(&self, item_name: &str, exact: bool) -> Option<Item> {
         fn strip_quantity_prefix(name: &str) -> (usize, &str) {
             let name = name.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
             let count_len = name.bytes().take_while(u8::is_ascii_digit).count();
@@ -405,7 +426,8 @@ impl Items {
                 // Dropped letters should not also shrink the OCR error budget.
                 .filter_map(|name| {
                     let score = levenshtein::levenshtein(name, &item_name);
-                    (score <= name.len().max(item_name.len()) / 5).then_some(score)
+                    let budget = name.len().max(item_name.len()) / 5;
+                    (score <= if exact { 0 } else { budget }).then_some(score)
                 })
                 .min();
 
@@ -713,6 +735,37 @@ mod tests {
                 items.find_item(name).is_none(),
                 "unexpected match for {name}"
             );
+        }
+    }
+
+    #[test]
+    fn exact_names_are_found_behind_misread_artwork() {
+        let items = catalog(&[
+            "Burston Prime Receiver",
+            "Kestrel Prime Blade",
+            "Forma Blueprint",
+        ]);
+        for (text, name, quantity) in [
+            // Read from real reward screens.
+            (
+                "r&‘u\"l!?‘f Y| Burston Prime Receiver *",
+                "Burston Prime Receiver",
+                1,
+            ),
+            ("SR T Kestrel Prime Blade", "Kestrel Prime Blade", 1),
+            ("SR T | 2 X Forma Blueprint", "Forma Blueprint", 2),
+        ] {
+            let item = items.find_item(text).expect(text);
+            assert_eq!((item.name.as_str(), item.quantity), (name, quantity));
+        }
+        for text in [
+            "Dual Kestrel Prime Blade",
+            "SR Dual Kestrel Prime Blade",
+            "SR T Kestrel Prime Blada",
+            "SR T Prime Blade",
+            "SR T",
+        ] {
+            assert!(items.find_item(text).is_none(), "{text}");
         }
     }
 

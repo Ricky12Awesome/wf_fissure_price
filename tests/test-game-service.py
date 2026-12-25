@@ -284,7 +284,100 @@ def game(fixture):
     wait_for(lambda: not hud_path.exists() and not capture_request(), "manual close during automatic delay")
     time.sleep(1.7)
     assert not hud_path.exists() and not capture_request(), "automatic delay overrode manual close"
+    append_log("ProjectionRewardChoice.lua: Selection countdown done")
+    title_scenarios(fixture, session, append_log, capture_request, send_reward_frame, choice_frame)
     return 37
+
+
+def title_scenarios(fixture, session, append_log, capture_request, send_reward_frame, choice_frame):
+    """The screen title alone opens and closes the HUD, whatever EE.log says and when."""
+    pid = os.getpid()
+    hud_path = session / f"hud-{pid}"
+    log_path = Path(os.environ["WFFP_LOG_FILE"])
+    assert (session / "watch").read_text() == "500"
+
+    def send_title(name, count=1):
+        # Every other pixel of the header, as sampled by the layer.
+        for _ in range(count):
+            temp = session / "title.tmp"
+            temp.write_bytes(b"WFF2" + struct.pack("<IIQI4I", 960, 540, 0, 1, 92, 21, 340, 24)
+                             + (fixture / f"title-{name}.rgba").read_bytes())
+            temp.replace(session / f"title-{pid}")
+            time.sleep(0.2)
+
+    def later_request(request, description):
+        return wait_for(lambda: capture_request() > request and capture_request(), description)
+
+    def closed():
+        return not hud_path.exists() and not capture_request()
+
+    send_title("relics", 3)
+    time.sleep(1.2)
+    assert closed(), "opened on the relic selection"
+    started = time.monotonic()
+    send_title("rewards")
+    request = wait_for(capture_request, "capture without a log entry")
+    assert (session / "watch").read_text() == "250", "a closing screen should be noticed soon"
+    assert time.monotonic() - started >= 0.95, "captured before the rewards can be there"
+    # The rewards are not there yet.
+    message = region_frame(bytes(1920 * 1080 * 4), request)
+    temp = session / "frame.tmp"
+    temp.write_bytes(message)
+    temp.replace(session / f"frame-{pid}")
+    request = later_request(request, "another capture after an unreadable one")
+    send_reward_frame(request)
+    # One reward is missing. The others stay up while it is being read again.
+    first = hud_path.read_bytes()
+    for _ in range(2):
+        request = later_request(request, "another capture after an incomplete one")
+        assert hud_path.read_bytes() == first, "incomplete prices were hidden"
+        assert (session / f"track-{pid}").read_text() == f"{request} 4", "choice is no longer tracked"
+        send_reward_frame(request)
+        time.sleep(0.2)
+        assert hud_path.read_bytes() == first, "equally incomplete prices were replaced"
+    request = later_request(request, "last capture after an incomplete one")
+    send_reward_frame(request, "complete.rgba")
+    wait_for(lambda: hud_path.read_bytes() != first, "complete prices")
+    time.sleep(0.8)
+    assert capture_request() == request, "complete rewards were read again"
+
+    # The log catches up, then the player picks the barrel and the screen closes.
+    append_log("ProjectionRewardChoice.lua: Got rewards")
+    time.sleep(0.2)
+    choice_frame(request, 0)
+    time.sleep(0.15)
+    for _ in range(3):
+        choice_frame(request)
+        time.sleep(0.15)
+    send_title("blank")
+    assert hud_path.exists(), "one unreadable title closed the HUD"
+    send_title("rewards")
+    send_title("relics")
+    assert hud_path.exists(), "one unreadable title closed the HUD"
+    send_title("relics")
+    wait_for(closed, "HUD closes with the screen")
+    wait_for(lambda: (session / "watch").read_text() == "500", "normal title interval")
+    recorded = log_path.read_text().count("Recorded selected reward for this mission")
+    append_log("ProjectionRewardChoice.lua: Selection countdown done")
+    wait_for(lambda: log_path.read_text().count("Recorded selected reward for this mission") > recorded, "pick credited after the screen closed")
+
+    # A close by the player is final for this screen, even if the log reports it later.
+    send_title("rewards")
+    request = wait_for(capture_request, "capture on the next screen")
+    send_reward_frame(request)
+    (session / f"toggle-{pid}").write_text("close")
+    wait_for(closed, "manual close")
+    append_log("ProjectionRewardChoice.lua: Got rewards")
+    send_title("rewards")
+    time.sleep(1.7)
+    assert closed(), "a late log entry overrode the manual close"
+    send_title("blank", 3)
+
+    # Without a readable title, the log still opens the HUD, and the titles are kept.
+    append_log("ProjectionRewardChoice.lua: Selection countdown done", "ProjectionRewardChoice.lua: Got rewards")
+    send_reward_frame(wait_for(capture_request, "capture from the log"))
+    append_log("ProjectionRewardChoice.lua: Selection countdown done")
+    wait_for(closed, "close from the log")
 
 
 def lost_session_game(fixture):
@@ -331,6 +424,15 @@ def main():
         text = "Braton Prime Stock"
         draw.text((1200 + (240 - draw.textlength(text, font=font)) / 2, 433), text, font=font, fill="white")
         (fixture / "stock.rgba").write_bytes(image.tobytes())
+        draw.rectangle((720, 412, 959, 459), fill="black")
+        text = "Rauta Prime Stock"
+        draw.text((720 + (240 - draw.textlength(text, font=font)) / 2, 433), text, font=font, fill="white")
+        (fixture / "complete.rgba").write_bytes(image.tobytes())
+        title_font = ImageFont.truetype(str(font_path), 32)
+        for name, text in [("rewards", "VOID FISSURE/REWARDS"), ("relics", "VOID FISSURE/SELECT RELIC"), ("blank", "")]:
+            title = Image.new("RGBA", (680, 48), (20, 24, 40, 255))
+            ImageDraw.Draw(title).text((90, 4), text, font=title_font, fill=(200, 190, 140))
+            (fixture / f"title-{name}.rgba").write_bytes(title.resize((340, 24), Image.Resampling.NEAREST).tobytes())
         theme_image = Image.open(root / "lib/tests/fixtures/theme-menu-header.png").convert("RGBA")
         theme_image = theme_image.resize((1920, 1080), Image.Resampling.LANCZOS)
         (fixture / "theme-pixels.rgba").write_bytes(theme_image.tobytes())
@@ -347,8 +449,8 @@ def main():
         log_path.write_text("earlier run\n")
         launcher = str(root / "scripts/wffp-hud")
         data = ["--prices", str(fixture / "prices.json"), "--filtered-items", str(fixture / "filtered.json")]
-        command = [launcher, "--verbose", "--log", "hud log.txt", "--game-shortcut", "none", "--test-shortcut-trigger", "Ctrl+F8", "--game-layer-dir", str(layer), "--game-font", str(font_path), "--overlay-theme", "legacy", *data, "--", sys.executable, str(Path(__file__).resolve()), "--game", tmp, "two words", "-option", "literal*"]
-        result = subprocess.run(command, env=env, cwd=tmp, capture_output=True, text=True, timeout=45)
+        command = [launcher, "--verbose", "--log", "hud log.txt", "--debug-dir", "debug pictures", "--game-shortcut", "none", "--test-shortcut-trigger", "Ctrl+F8", "--game-layer-dir", str(layer), "--game-font", str(font_path), "--overlay-theme", "legacy", *data, "--", sys.executable, str(Path(__file__).resolve()), "--game", tmp, "two words", "-option", "literal*"]
+        result = subprocess.run(command, env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
         assert result.returncode == 37, (result.returncode, result.stdout, result.stderr)
         assert "game stdout is preserved" in result.stdout, result.stdout
         assert "game stderr is preserved" in result.stderr, result.stderr
@@ -368,6 +470,16 @@ def main():
         assert not (fixture / "data/applications").exists(), "game mode registered a desktop portal"
         assert "Automatic reward capture requested:" in logs, logs
         assert "Automatic reward capture cancelled by manual action" in logs, logs
+        assert "Reward screen recognized by its title" in logs, logs
+        assert "title was not recognized" in logs, logs
+        names = [path.name.split("-", 2)[2] for path in sorted((fixture / "debug pictures").iterdir())]
+        for name in ["unreadable.png", "3of4.png", "4of4.png", "titles-closed.png", "titles-missed.png"]:
+            assert any(picture.endswith(name) for picture in names), (name, names)
+        for path in (fixture / "debug pictures").iterdir():
+            assert f"Saving debug picture {path.name}" in logs, path
+            with Image.open(path) as picture:
+                picture.load()
+                assert "capture" not in path.name or picture.size == (1920, 1080), (path, picture.size)
 
         # Neither a missing portal nor losing the session may end the game. The
         # game can also be installed in a Steam library on another drive.
@@ -389,6 +501,14 @@ def main():
         assert result.returncode == 2, result.stderr
         assert "requires COMMAND" in error_path.read_text(), error_path.read_text()
         assert "Configuration:" not in error_path.read_text(), "debug logs enabled by default"
+
+        # A debug directory alone is enough to get a complete log.
+        result = subprocess.run([launcher, "--debug-dir", "new/debug"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2, result.stderr
+        assert "Configuration:" in (fixture / "new/debug/wffp.log").read_text()
+        (fixture / "file").touch()
+        result = subprocess.run([launcher, "--debug-dir", "file/debug"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2 and "could not create debug directory" in result.stderr, result.stderr
 
         result = subprocess.run([launcher, "--verbose"], env=env, cwd=tmp, capture_output=True, text=True, timeout=10)
         assert result.returncode == 2 and "Configuration:" in result.stderr, result.stderr

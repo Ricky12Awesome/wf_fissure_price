@@ -38,6 +38,19 @@ impl Choice {
         })
     }
 
+    /// Keep tracking the same rewards while another request is reading them again.
+    pub fn follow(&mut self, request: u64) {
+        self.request = request;
+        if self.blanks < 3
+            && let Err(e) = atomic_write(
+                &self.track,
+                format!("{request} {}", self.slots.len()).as_bytes(),
+            )
+        {
+            log::warn!("Cannot track relic choice: {e:#}");
+        }
+    }
+
     pub fn sample(&mut self, ui: f32) {
         if self.blanks >= 3 {
             return;

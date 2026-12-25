@@ -191,9 +191,14 @@ pub fn watch_events(file: impl AsRef<Path>, emit: impl Fn(RewardEvent)) -> anyho
         // Preserve log order, even when several transitions arrive in one write.
         for line in lines {
             if let Some(event) = rewards.event(&line) {
-                debug!("EE.log reward event: {event:?} (offset {})", tail.pos);
+                let age = tail.age(&line);
+                debug!(
+                    "EE.log reward event: {event:?} (offset {}, logged {:.1} s ago)",
+                    tail.pos,
+                    age.as_secs_f64()
+                );
                 closes_at = (event == RewardEvent::Ready)
-                    .then(|| Instant::now() + SELECTION_TIME.saturating_sub(tail.age(&line)));
+                    .then(|| Instant::now() + SELECTION_TIME.saturating_sub(age));
                 emit(event);
             }
         }

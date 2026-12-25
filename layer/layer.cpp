@@ -356,7 +356,9 @@ struct CaptureRegion {
 // Pixels on their way back from the GPU, handed to the CLI by a later present.
 struct Readback {
     Transfer t;
-    bool pending = false, choice = false;
+    bool pending = false;
+    const char *output = ""; // File name without the process ID.
+    uint32_t step = 1;       // Only every nth pixel in both directions is kept.
     uint64_t request = 0;
     size_t bytes = 0;
     std::vector<CaptureRegion> regions;
@@ -377,7 +379,8 @@ struct Swapchain {
     std::vector<VkImage> images;
     std::vector<VkSemaphore> ready;
     uint64_t last_capture = 0;
-    std::chrono::steady_clock::time_point next_choice{}, choice_deadline{};
+    std::chrono::steady_clock::time_point next_choice{}, choice_deadline{}, next_title{};
+    bool watched = false; // The CLI wants to know the title of the current screen.
     bool enabled = false;
     bool wayland = false;
     Hud hud;
@@ -546,16 +549,23 @@ void update_hud(Swapchain &s) {
     s.hud.version = ++version;
     s.hud_file = file;
 }
-std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request,
-                                           unsigned choice_slots = 0) {
-    // Match the physical UI geometry in lib/src/util.rs and lib/src/ocr.rs.
+// Physical pixels per pixel of the game's UI at 1080p.
+float ui_scale(const Swapchain &s) {
     float ui = 1.f;
     if (const char *value = getenv("WFFP_GAME_UI_SCALE")) {
         float parsed = std::strtof(value, nullptr);
         if (std::isfinite(parsed) && parsed > 0 && parsed <= 3)
             ui = parsed;
     }
-    float scale = s.extent.height / 1080.f * ui;
+    return s.extent.height / 1080.f * ui;
+}
+// The title's large letters stay readable at half the 1080p size. Skipping the other
+// pixels keeps checking it regularly as cheap as sampling the selection.
+uint32_t title_step(const Swapchain &s) { return std::max(1u, uint32_t(ui_scale(s) * 2.f)); }
+std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request,
+                                           unsigned choice_slots = 0, bool title = false) {
+    // Match the physical UI geometry in lib/src/util.rs and lib/src/ocr.rs.
+    float scale = ui_scale(s);
     std::vector<CaptureRegion> regions;
     auto add = [&](float x, float y, float w, float h) {
         auto left = uint32_t(std::clamp(std::floor(x) - 2.f, 0.f, float(s.extent.width)));
@@ -565,6 +575,10 @@ std::vector<CaptureRegion> capture_regions(const Swapchain &s, uint64_t request,
         if (right > left && bottom > top)
             regions.push_back({left, top, right - left, bottom - top});
     };
+    if (title) {
+        add(187.5f * scale, 45.f * scale, 675.f * scale, 45.f * scale);
+        return regions;
+    }
     if (choice_slots == 3 || choice_slots == 4) {
         // Only the small upper-right selection markers, centered like the OCR slots.
         for (unsigned i = 0; i < choice_slots; ++i) {
@@ -593,7 +607,7 @@ float hdr_white() {
     return 203.f;
 }
 void write_frame(Swapchain &s, const uint8_t *data, const std::vector<CaptureRegion> &regions,
-                 uint64_t request, float white, bool choice = false) {
+                 uint64_t request, float white, const char *output = "frame", uint32_t step = 1) {
     std::vector<uint8_t> out;
     size_t pixels = 0;
     for (const auto &r : regions)
@@ -601,22 +615,28 @@ void write_frame(Swapchain &s, const uint8_t *data, const std::vector<CaptureReg
     out.reserve(24 + regions.size() * 16 + pixels * 4);
     for (char c : std::string("WFF2"))
         out.push_back(c);
-    put32(out, s.extent.width);
-    put32(out, s.extent.height);
+    put32(out, s.extent.width / step);
+    put32(out, s.extent.height / step);
     put32(out, uint32_t(request));
     put32(out, uint32_t(request >> 32));
     put32(out, uint32_t(regions.size()));
     size_t offset = 0;
+    unsigned stride = pixel_size(s.format);
     for (const auto &r : regions) {
-        for (uint32_t value : {r.x, r.y, r.w, r.h})
+        uint32_t w = r.w / step, h = r.h / step;
+        for (uint32_t value : {r.x / step, r.y / step, w, h})
             put32(out, value);
-        size_t count = size_t(r.w) * r.h;
         size_t start = out.size();
-        out.resize(start + count * 4);
-        to_sdr(data + offset, out.data() + start, count, s.format, s.space, white);
-        offset += count * pixel_size(s.format);
+        out.resize(start + size_t(w) * h * 4);
+        if (step == 1)
+            to_sdr(data + offset, out.data() + start, size_t(w) * h, s.format, s.space, white);
+        else
+            for (size_t i = 0; i < size_t(w) * h; ++i)
+                to_sdr(data + offset + (i / w * r.w + i % w) * step * stride,
+                       out.data() + start + i * 4, 1, s.format, s.space, white);
+        offset += size_t(r.w) * r.h * stride;
     }
-    atomic_write(pidfile(choice ? "choice" : "frame"), out.data(), out.size());
+    atomic_write(pidfile(output), out.data(), out.size());
 }
 // XQueryKeymap observes keys without grabs or windows, including Proton's Xwayland window.
 // Native Wayland uses the CLI's portal shortcut instead.
@@ -780,8 +800,9 @@ void collect_readback(Swapchain &s, bool wait = false) {
         return;
     r.pending = false;
     auto ready = std::chrono::steady_clock::now();
-    write_frame(s, r.t.mapped, r.regions, r.request, hdr_white(), r.choice);
-    if (getenv("WFFP_TIMINGS")) {
+    write_frame(s, r.t.mapped, r.regions, r.request, hdr_white(), r.output, r.step);
+    // Titles are sampled all the time and would bury everything else in the log.
+    if (getenv("WFFP_TIMINGS") && std::strcmp(r.output, "title")) {
         auto ms = [](auto duration) {
             return std::chrono::duration<double, std::milli>(duration).count();
         };
@@ -796,7 +817,7 @@ void collect_readback(Swapchain &s, bool wait = false) {
 // Without a HUD, give back the memory as the game cycles through its images.
 void release_unused(Swapchain &s, VkImage image) {
     s.composites.erase(image);
-    if (s.readback && !s.readback->pending)
+    if (!s.watched && s.readback && !s.readback->pending)
         s.readback.reset();
 }
 // Used by the swapchain hook and the windowless integration tests. Capture always precedes HUD
@@ -804,14 +825,14 @@ void release_unused(Swapchain &s, VkImage image) {
 void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_t wait_count,
              const VkSemaphore *waits, VkSemaphore signal, const Hud &hud, bool capture,
              uint64_t request, VkImageLayout layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-             bool *consumed = nullptr, unsigned choice_slots = 0) {
+             bool *consumed = nullptr, unsigned choice_slots = 0, bool title = false) {
     bool visible = !hud.pixels.empty();
     float white = hdr_white();
     bool compute = q.device->families[q.family].queueFlags & VK_QUEUE_COMPUTE_BIT;
     if (capture) {
         // Captures are far apart, so this waits only if the last one is still in flight.
         collect_readback(s, true);
-        auto regions = capture_regions(s, request, choice_slots);
+        auto regions = capture_regions(s, request, choice_slots, title);
         std::vector<VkBufferImageCopy> copies;
         size_t bytes = 0;
         for (const auto &r : regions) {
@@ -840,7 +861,8 @@ void process(Swapchain &s, VkImage image, const Queue &q, VkQueue queue, uint32_
         r.regions = std::move(regions);
         r.request = request;
         r.bytes = bytes;
-        r.choice = choice_slots != 0;
+        r.output = title ? "title" : choice_slots ? "choice" : "frame";
+        r.step = title ? title_step(s) : 1;
         r.pending = true;
         // Capture excludes any visible HUD: the queue runs that copy before composing
         // the HUD in its own small rectangle on either the GPU or CPU fallback.
@@ -1244,19 +1266,6 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
         const auto &hud = s.hud;
         auto image = s.images[info->pImageIndices[i]];
         bool capture = capture_ready && request && request != s.last_capture;
-        // A live relic screen may change selection until countdown completion.
-        // Reuse readback without hiding the cursor or triggering OCR again.
-        unsigned choice_slots = 0;
-        auto now = std::chrono::steady_clock::now();
-        if (request && request == s.last_capture && !hud.pixels.empty() &&
-            now >= s.next_choice && now < s.choice_deadline) {
-            s.next_choice = now + std::chrono::milliseconds(150);
-            uint64_t tracked = 0;
-            unsigned slots = 0;
-            if (std::ifstream(wffp::pidfile("track")) >> tracked >> slots &&
-                tracked == request && (slots == 3 || slots == 4))
-                choice_slots = slots;
-        }
         // Once any submit consumes the game's waits, subsequent swapchains run on this same queue.
         // Each image has its own present semaphore, reused only after the game reacquires that
         // image.
@@ -1280,13 +1289,39 @@ VKAPI_ATTR VkResult VKAPI_CALL wffpQueuePresentKHR(VkQueue queue, const VkPresen
         };
         try {
             wffp::collect_readback(s);
-            if (hud.pixels.empty() && !capture) {
+            // Samples can wait a frame for the previous one instead of blocking this one.
+            bool idle = !s.readback || !s.readback->pending;
+            auto now = std::chrono::steady_clock::now();
+            // A live relic screen may change selection until countdown completion.
+            // Reuse readback without hiding the cursor or triggering OCR again.
+            unsigned choice_slots = 0;
+            if (idle && request && request == s.last_capture && !hud.pixels.empty() &&
+                now >= s.next_choice && now < s.choice_deadline) {
+                s.next_choice = now + std::chrono::milliseconds(150);
+                uint64_t tracked = 0;
+                unsigned slots = 0;
+                if (std::ifstream(wffp::pidfile("track")) >> tracked >> slots &&
+                    tracked == request && (slots == 3 || slots == 4))
+                    choice_slots = slots;
+            }
+            // EE.log can report the reward screen late, so the CLI also watches for its
+            // title. That never competes with a capture it already asked for.
+            bool title = false;
+            if (idle && !choice_slots && !(request && request != s.last_capture) &&
+                now >= s.next_title) {
+                uint64_t interval = wffp::read_counter(wffp::file("watch"));
+                s.watched = title = interval != 0;
+                s.next_title = now + std::chrono::milliseconds(
+                                         interval ? std::clamp<uint64_t>(interval, 100, 10000)
+                                                  : 1000);
+            }
+            if (hud.pixels.empty() && !capture && !title) {
                 wffp::release_unused(s, image);
                 continue;
             }
             wffp::process(s, image, q, queue, wait_count, waits, signal,
-                          hud, capture || choice_slots, request, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                          &consumed, choice_slots);
+                          hud, capture || choice_slots || title, request,
+                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, &consumed, choice_slots, title);
             wait_count = 0;
             waits = nullptr;
             signals.push_back(signal);

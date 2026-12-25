@@ -2,6 +2,8 @@
 //! A private directory carries immutable, atomically replaced RGBA messages to
 //! the in-process Vulkan layer. OCR, fonts and price lookups stay outside the game.
 mod choice;
+mod debug;
+mod screen;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -21,10 +23,12 @@ use bin::inventory::{Inventory, MissionInventory, Pickup};
 use bin::overlay::OverlayAnchor;
 use bin::watcher::RewardEvent;
 use choice::Choice;
+use debug::Recorder;
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use lib::theme::DEFAULT_THEMES;
 use lib::wfinfo::Items;
 use log::{debug, error, info, warn};
+use screen::{Change, Screen, Title};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinSet};
@@ -32,9 +36,25 @@ use tokio::task::{JoinError, JoinSet};
 struct Hud {
     bytes: Vec<u8>,
     slots: Vec<Option<Pickup>>,
+    /// How many reward names could be read, and how many could not.
+    read: usize,
+    missing: usize,
 }
 
-type OcrResult = (String, u64, anyhow::Result<Option<Hud>>);
+struct OcrResult {
+    pid: String,
+    request: u64,
+    hud: anyhow::Result<Option<Hud>>,
+    /// The captured frame, if debug pictures were asked for.
+    picture: Option<DynamicImage>,
+}
+
+/// Gives the rewards time to appear after the title. If that is not enough, the
+/// capture is repeated.
+const TITLE_CAPTURE_DELAY: Duration = Duration::from_millis(1000);
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+/// Some rewards never have a name, for example with fewer than three players.
+const MAX_INCOMPLETE_RETRIES: u32 = 3;
 
 const MAX_PIXELS: u64 = 33_177_600; // 8K, with bounded allocations on both sides.
 
@@ -52,11 +72,19 @@ enum CaptureKind {
 #[derive(Default)]
 struct AutomaticCapture {
     pending: Option<(Instant, u64)>,
+    /// The latest one that was started.
+    request: u64,
 }
 
 impl AutomaticCapture {
-    fn schedule(&mut self, sequence: u64, now: Instant) {
-        self.pending = Some((now + bin::watcher::AUTO_CAPTURE_DELAY, sequence));
+    fn schedule(&mut self, sequence: u64, at: Instant) {
+        // The title and EE.log can both ask for the same screen.
+        if self
+            .pending
+            .is_none_or(|(earlier, scheduled)| scheduled != sequence || at < earlier)
+        {
+            self.pending = Some((at, sequence));
+        }
     }
 
     fn deadline(&self) -> Instant {
@@ -188,7 +216,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 fn request_capture(dir: &Path, sequence: &mut u64, kind: CaptureKind) -> anyhow::Result<u64> {
     *sequence += 1;
-    clear_huds(dir);
     if kind == CaptureKind::ThemeTest {
         atomic_write(&dir.join("test-capture"), sequence.to_string().as_bytes())?;
     } else {
@@ -228,6 +255,7 @@ fn toggle(dir: &Path, sequence: &mut u64, kind: CaptureKind) -> anyhow::Result<(
         let _ = fs::remove_file(dir.join("test-capture"));
         end_capture(dir)
     } else {
+        clear_huds(dir);
         request_capture(dir, sequence, kind).map(drop)
     }
 }
@@ -353,9 +381,12 @@ fn render_hud(
         .iter()
         .map(|item| inventory?.pickup(item.as_ref()?))
         .collect();
+    let read = rewards.iter().flatten().count();
     Ok(Some(Hud {
         bytes: encode_hud(panel, (fw, fh), args, scale),
         slots,
+        read,
+        missing: rewards.len() - read,
     }))
 }
 
@@ -510,6 +541,15 @@ struct HudSession {
     mission: MissionInventory,
     selecting: bool,
     choice: Option<Choice>,
+    screen: Screen,
+    /// The title was recognized since EE.log last reported the end of a selection.
+    recognized: bool,
+    titles: JoinSet<anyhow::Result<Title>>,
+    /// How often prices that cover only some of the rewards were read again.
+    retries: u32,
+    /// The request whose prices are on display, and how many rewards they cover.
+    shown: Option<(u64, usize)>,
+    recorder: Option<Recorder>,
     jobs: JoinSet<OcrResult>,
     toggles: HashMap<PathBuf, String>,
     frames: HashMap<PathBuf, std::time::SystemTime>,
@@ -538,6 +578,12 @@ impl HudSession {
             mission: MissionInventory::default(),
             selecting: false,
             choice: None,
+            screen: Screen::default(),
+            recognized: false,
+            titles: JoinSet::new(),
+            retries: 0,
+            shown: None,
+            recorder: args.debug_dir.clone().map(Recorder::new),
             jobs: JoinSet::new(),
             toggles: HashMap::new(),
             frames: HashMap::new(),
@@ -561,6 +607,9 @@ impl HudSession {
         if self.args.game_shortcut == "portal" {
             self.start_portal();
         }
+        if let Err(e) = self.watch_title() {
+            warn!("Cannot watch the screen title, relying on EE.log: {e:#}");
+        }
         let mut interval = tokio::time::interval(Duration::from_millis(30));
         let result = loop {
             let action = tokio::select! {
@@ -572,6 +621,7 @@ impl HudSession {
                     self.automatic_capture()
                 }
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => self.finish_ocr(result),
+                Some(result) = self.titles.join_next(), if !self.titles.is_empty() => self.finish_title(result),
                 _ = interval.tick() => match self.poll() {
                     Ok(()) => Ok(()),
                     // The layer can no longer reach us, and never will again.
@@ -583,6 +633,8 @@ impl HudSession {
             }
         };
         self.jobs.shutdown().await;
+        self.titles.shutdown().await;
+        let _ = fs::remove_file(self.dir.join("watch"));
         result
     }
 
@@ -597,7 +649,112 @@ impl HudSession {
             warn!("Cannot capture rewards: no price or item data is available yet");
             return Ok(());
         }
-        toggle(&self.dir, &mut self.sequence, kind)
+        // Without prices on display, the player wants them, not to cancel reading them.
+        if kind == CaptureKind::Rewards
+            && self.screen.open
+            && self.automatic.request == self.sequence
+            && self.shown() == 0
+            && capture_pending(&self.dir)
+        {
+            debug!("Shortcut ignored: the rewards are already being read");
+            return Ok(());
+        }
+        let result = toggle(&self.dir, &mut self.sequence, kind);
+        if kind == CaptureKind::Rewards {
+            self.screen.dismissed = self.screen.open && !capture_pending(&self.dir);
+        }
+        result
+    }
+
+    /// Closes the HUD and cancels every capture that has not produced one yet.
+    fn hide(&mut self) -> anyhow::Result<()> {
+        self.automatic.pending = None;
+        self.sequence += 1;
+        clear_huds(&self.dir);
+        end_capture(&self.dir)
+    }
+
+    /// The layer samples the title for as long as this file exists.
+    fn watch_title(&self) -> anyhow::Result<()> {
+        let interval = self.screen.interval_ms().to_string();
+        atomic_write(&self.dir.join("watch"), interval.as_bytes())
+    }
+
+    fn finish_title(
+        &mut self,
+        result: Result<anyhow::Result<Title>, JoinError>,
+    ) -> anyhow::Result<()> {
+        let title = match result.map_err(Into::into).flatten() {
+            Ok(title) => title,
+            Err(e) => {
+                // It would fail again for every sample.
+                let _ = fs::remove_file(self.dir.join("watch"));
+                return Err(e).context("cannot read the screen title, relying on EE.log");
+            }
+        };
+        let change = self.screen.update(lib::ocr::is_reward_title(&title.text));
+        if change == Some(Change::Opened) {
+            debug!("Reward screen recognized by its title {:?}", title.text);
+        }
+        if change.is_some() {
+            // At worst the interval stays as it is.
+            let _ = self.watch_title();
+        }
+        if let Some(recorder) = &mut self.recorder {
+            recorder.title(title);
+        }
+        match change {
+            Some(Change::Opened) => {
+                self.recognized = true;
+                self.retries = 0;
+                if capture_pending(&self.dir) {
+                    debug!("Automatic reward capture skipped: capture/HUD already active");
+                } else {
+                    self.automatic
+                        .schedule(self.sequence, Instant::now() + TITLE_CAPTURE_DELAY);
+                }
+            }
+            Some(Change::Closed) => {
+                debug!("Reward screen title is gone");
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.save_titles("closed");
+                }
+                // Not while the theme test is on display.
+                if !capture_pending(&self.dir)
+                    || capture_kind(&self.dir, self.sequence) == CaptureKind::Rewards
+                {
+                    let tracked = self.sequence;
+                    let hidden = self.hide();
+                    // EE.log may still report that the selection ended normally.
+                    if let Some(choice) = &mut self.choice
+                        && choice.request == tracked
+                    {
+                        choice.request = self.sequence;
+                    }
+                    hidden?;
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// The rewards can appear a while after the title, or be hidden behind a menu.
+    /// Keep trying for as long as the title says that they should be there.
+    fn retry(&mut self, nothing: bool) {
+        if self.screen.open && (nothing || self.retries < MAX_INCOMPLETE_RETRIES) {
+            self.retries = if nothing { 0 } else { self.retries + 1 };
+            self.automatic
+                .schedule(self.sequence, Instant::now() + RETRY_DELAY);
+            debug!("Not all reward names are readable yet, trying again");
+        }
+    }
+
+    /// Rewards covered by the prices on display.
+    fn shown(&self) -> usize {
+        self.shown
+            .filter(|(request, _)| *request == self.sequence)
+            .map_or(0, |(_, rewards)| rewards)
     }
 
     fn reward_event(&mut self, event: RewardEvent) -> anyhow::Result<()> {
@@ -606,8 +763,13 @@ impl HudSession {
                 self.selecting = true;
                 if capture_pending(&self.dir) {
                     debug!("Automatic reward capture skipped: capture/HUD already active");
+                } else if self.screen.dismissed {
+                    debug!("Automatic reward capture skipped: closed by the player");
                 } else {
-                    self.automatic.schedule(self.sequence, Instant::now());
+                    self.automatic.schedule(
+                        self.sequence,
+                        Instant::now() + bin::watcher::AUTO_CAPTURE_DELAY,
+                    );
                     debug!("Automatic reward capture scheduled after 1500 ms");
                 }
             }
@@ -619,6 +781,13 @@ impl HudSession {
                         return Ok(());
                     }
                 }
+                if self.selecting && !self.recognized {
+                    debug!("EE.log reported a reward screen whose title was not recognized");
+                    if let Some(recorder) = &mut self.recorder {
+                        recorder.save_titles("missed");
+                    }
+                }
+                self.recognized = false;
                 self.selecting = false;
                 if let Some(tracked) = self.choice.take()
                     && event == RewardEvent::Selected
@@ -628,10 +797,7 @@ impl HudSession {
                     self.mission.record(pickup);
                     debug!("Recorded selected reward for this mission");
                 }
-                self.automatic.pending = None;
-                self.sequence += 1;
-                clear_huds(&self.dir);
-                end_capture(&self.dir)?;
+                self.hide()?;
                 debug!("Reward selection closed; cancelled automatic capture and HUD");
             }
         }
@@ -643,19 +809,55 @@ impl HudSession {
             debug!("Automatic reward capture cancelled by manual action");
         } else if self.items.borrow().is_none() {
             debug!("Automatic reward capture skipped: no price or item data yet");
+            self.retry(true);
         } else {
+            // Prices that cover only some of the rewards stay up while reading again.
+            let shown = self.shown();
+            if shown == 0 {
+                clear_huds(&self.dir);
+            }
             let request = request_capture(&self.dir, &mut self.sequence, CaptureKind::Rewards)?;
+            self.automatic.request = request;
+            if shown > 0 {
+                self.shown = Some((request, shown));
+                if let Some(choice) = &mut self.choice {
+                    choice.follow(request);
+                }
+            }
             debug!("Automatic reward capture requested: request={request}");
         }
         Ok(())
     }
 
     fn finish_ocr(&mut self, result: Result<OcrResult, JoinError>) -> anyhow::Result<()> {
-        let (pid, request, result) = result.context("game OCR worker")?;
+        let OcrResult {
+            pid,
+            request,
+            hud: result,
+            picture,
+        } = result.context("game OCR worker")?;
+        if let (Some(recorder), Some(picture)) = (&mut self.recorder, picture) {
+            let outcome = match &result {
+                Ok(Some(hud)) => format!("{}of{}", hud.read, hud.read + hud.missing),
+                Ok(None) => "unreadable".into(),
+                Err(_) => "failed".into(),
+            };
+            recorder.save(&format!("capture-{request}-{outcome}"), picture);
+        }
         if request != self.sequence {
+            debug!("Capture result dropped, request={request} was cancelled");
             return Ok(());
         }
+        let shown = self.shown();
+        match &result {
+            Ok(Some(hud)) if hud.missing > 0 => self.retry(false),
+            Ok(None) => self.retry(shown == 0),
+            _ => {}
+        }
         match result {
+            // Reading again did not help. The prices on display are still correct.
+            Ok(Some(hud)) if shown > 0 && hud.read <= shown => return Ok(()),
+            Ok(None) | Err(_) if shown > 0 => return Ok(()),
             Ok(Some(hud)) => {
                 // A manual capture can precede the buffered Ready line.
                 // Only a subsequent Ready/Selected cycle can credit it.
@@ -666,7 +868,10 @@ impl HudSession {
                     }
                 }
                 match atomic_write(&self.dir.join(format!("hud-{pid}")), &hud.bytes) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        self.shown = Some((request, hud.read));
+                        return Ok(());
+                    }
                     Err(e) => warn!("Cannot show the reward HUD: {e:#}"),
                 }
             }
@@ -716,6 +921,8 @@ impl HudSession {
                 self.layer_toggle(path, CaptureKind::ThemeTest);
             } else if let Some(pid) = name.strip_prefix("frame-") {
                 self.layer_frame(path, pid);
+            } else if name.starts_with("title-") {
+                self.layer_title(path);
             }
         }
         Ok(())
@@ -732,6 +939,21 @@ impl HudSession {
         if let Err(e) = self.toggle(kind) {
             warn!("Cannot toggle the HUD: {e:#}");
         }
+    }
+
+    fn layer_title(&mut self, path: PathBuf) {
+        let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) else {
+            return;
+        };
+        if self.frames.get(&path) == Some(&modified) || !self.titles.is_empty() {
+            return;
+        }
+        if self.frames.insert(path.clone(), modified).is_none() {
+            debug!("Watching the screen title to recognize the reward screen");
+        }
+        let ui = self.args.game_ui_scale;
+        self.titles
+            .spawn_blocking(move || Title::read(&fs::read(&path)?, ui));
     }
 
     fn layer_frame(&mut self, path: PathBuf, pid: &str) {
@@ -773,9 +995,11 @@ impl HudSession {
         };
         let (args, font, pid) = (self.args.clone(), self.font.clone(), pid.to_owned());
         let items = self.items.borrow().clone();
+        let record = self.recorder.is_some() && kind == CaptureKind::Rewards;
         self.jobs.spawn_blocking(move || {
             let start = Instant::now();
             let request = frame.request;
+            let picture = record.then(|| frame.image.clone());
             let hud = match kind {
                 CaptureKind::Rewards => items
                     .context("no price or item data")
@@ -784,6 +1008,8 @@ impl HudSession {
                     result.map(|bytes| Hud {
                         bytes,
                         slots: vec![],
+                        read: 0,
+                        missing: 0,
                     })
                 }),
             };
@@ -791,7 +1017,12 @@ impl HudSession {
                 "OCR/HUD timing: request={request}, {:.2} ms",
                 start.elapsed().as_secs_f64() * 1000.0
             );
-            (pid, request, hud)
+            OcrResult {
+                pid,
+                request,
+                hud,
+                picture,
+            }
         });
     }
 }
@@ -907,25 +1138,27 @@ mod tests {
     fn automatic_capture_keeps_delay_and_cancels_on_manual_actions_or_selection_close() {
         let now = Instant::now();
         let mut automatic = AutomaticCapture::default();
-        automatic.schedule(10, now);
+        let delay = bin::watcher::AUTO_CAPTURE_DELAY;
+        automatic.schedule(10, now + delay);
         assert!(!automatic.take_due(10, now + Duration::from_millis(1499)));
         assert!(automatic.take_due(10, now + Duration::from_millis(1500)));
         assert!(
             !automatic.take_due(10, now + Duration::from_secs(2)),
             "must fire once"
         );
-        automatic.schedule(10, now);
+        automatic.schedule(10, now + delay);
         assert!(
             !automatic.take_due(11, now + Duration::from_secs(2)),
             "manual capture supersedes automatic"
         );
-        automatic.schedule(11, now);
+        automatic.schedule(11, now + delay);
         automatic.pending = None;
         assert!(
             !automatic.take_due(12, now + Duration::from_secs(2)),
             "selection close cancels delay"
         );
-        automatic.schedule(12, now + Duration::from_secs(3));
+        automatic.schedule(12, now + Duration::from_secs(3) + delay);
+        automatic.schedule(12, now + Duration::from_secs(9));
         assert!(!automatic.take_due(12, now + Duration::from_millis(4499)));
         assert!(
             automatic.take_due(12, now + Duration::from_millis(4500)),
@@ -949,8 +1182,15 @@ mod tests {
         let hud = Hud {
             bytes: b"finished".to_vec(),
             slots: vec![],
+            read: 4,
+            missing: 0,
         };
-        Ok(("1".into(), request, Ok(Some(hud))))
+        Ok(OcrResult {
+            pid: "1".into(),
+            request,
+            hud: Ok(Some(hud)),
+            picture: None,
+        })
     }
 
     #[test]
@@ -976,6 +1216,91 @@ mod tests {
             cancel(&mut session).unwrap();
             assert!(!hud.exists() && !capture_pending(dir.path()));
         }
+    }
+
+    fn show_title(session: &mut HudSession, text: &str) {
+        session
+            .finish_title(Ok(Ok(Title {
+                text: text.into(),
+                image: image::RgbImage::new(1, 1),
+            })))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_title_leaves_other_captures_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let hud = dir.path().join("hud-1");
+        let mut session = test_session(dir.path(), Some(Items::default()));
+
+        // The player was faster.
+        session.toggle(CaptureKind::Rewards).unwrap();
+        show_title(&mut session, "VOID FISSURE/REWARDS");
+        assert!(session.automatic.pending.is_none());
+        session.finish_ocr(ocr_result(session.sequence)).unwrap();
+        assert!(hud.exists());
+
+        // The theme test is not about this screen, so it outlives it.
+        session.toggle(CaptureKind::ThemeTest).unwrap();
+        fs::write(&hud, "theme test").unwrap();
+        for _ in 0..3 {
+            show_title(&mut session, "");
+        }
+        assert!(!session.screen.open && hud.exists() && capture_pending(dir.path()));
+    }
+
+    #[test]
+    fn an_unreadable_capture_is_repeated_only_while_the_title_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = test_session(dir.path(), Some(Items::default()));
+        let unreadable = |session: &mut HudSession| {
+            session.toggle(CaptureKind::Rewards).unwrap();
+            let mut result = ocr_result(session.sequence).unwrap();
+            result.hud = Ok(None);
+            session.finish_ocr(Ok(result)).unwrap();
+            assert!(!capture_pending(dir.path()));
+            session.automatic.pending.take().is_some()
+        };
+        assert!(!unreadable(&mut session));
+        show_title(&mut session, "VOID FISSURE/REWARDS");
+        for _ in 0..10 {
+            assert!(unreadable(&mut session));
+        }
+        show_title(&mut session, "");
+        show_title(&mut session, "");
+        assert!(!unreadable(&mut session));
+    }
+
+    #[test]
+    fn the_shortcut_does_not_cancel_rewards_that_are_still_being_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let hud = dir.path().join("hud-1");
+        let mut session = test_session(dir.path(), Some(Items::default()));
+        show_title(&mut session, "VOID FISSURE/REWARDS");
+        session.automatic.pending = Some((Instant::now(), session.sequence));
+        session.automatic_capture().unwrap();
+        let request = session.sequence;
+        session.toggle(CaptureKind::Rewards).unwrap();
+        session.finish_ocr(ocr_result(request)).unwrap();
+        assert!(hud.exists());
+        session.toggle(CaptureKind::Rewards).unwrap();
+        assert!(!hud.exists() && !capture_pending(dir.path()));
+        session.reward_event(RewardEvent::Ready).unwrap();
+        assert!(session.automatic.pending.is_none(), "reopened by the log");
+        // Its own capture can still be cancelled.
+        session.toggle(CaptureKind::Rewards).unwrap();
+        session.toggle(CaptureKind::Rewards).unwrap();
+        assert!(!capture_pending(dir.path()));
+    }
+
+    #[test]
+    fn a_title_that_cannot_be_read_stops_the_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("watch"), "500").unwrap();
+        let mut session = test_session(dir.path(), Some(Items::default()));
+        let result = Title::read(b"not a sample", 1.0).map(|_| unreachable!());
+        assert!(session.finish_title(Ok(result)).is_err());
+        assert!(!dir.path().join("watch").exists());
     }
 
     #[test]

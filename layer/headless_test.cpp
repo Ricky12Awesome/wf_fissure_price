@@ -189,6 +189,37 @@ static void test_present_hook(std::shared_ptr<wffp::Device> d, VkQueue queue, ui
     }
     expect(s->composites.empty() && !s->readback, "closed HUD kept its GPU memory");
 
+    // The title is sampled at the interval the CLI asks for, again without waiting.
+    auto title = wffp::pidfile("title");
+    wffp::counter(wffp::file("watch"), 10000);
+    s->next_title = {};
+    present(0);
+    expect(s->readback && s->readback->pending, "title was not sampled");
+    auto sampled = s->next_title;
+    render[1]->wait(); // This test's own frame, which it is about to draw again.
+    d->GetFenceStatus = [](VkDevice, VkFence) { return VK_NOT_READY; };
+    d->WaitForFences = [](VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all,
+                          uint64_t timeout) {
+        ++gpu_waits;
+        return vkWaitForFences(device, count, fences, all, timeout);
+    };
+    s->next_title = {};
+    present(1);
+    expect(gpu_waits == 0 && !std::filesystem::exists(title),
+           "a new title sample must not wait for the last one");
+    d->load();
+    d->QueuePresentKHR = fake_present;
+    d->DestroySwapchainKHR = destroy_swapchain;
+    s->next_title = sampled;
+    check(vkQueueWaitIdle(queue));
+    present(0);
+    expect(std::filesystem::exists(title), "a later present should deliver the title");
+    expect(s->readback && !s->readback->pending, "title sampled too early, or its buffer lost");
+    std::filesystem::remove(wffp::file("watch"));
+    s->next_title = {};
+    present(1);
+    expect(!s->readback, "titles are still sampled after the CLI stopped asking");
+
     // Running out of memory while showing a capture's HUD costs the HUD, not the capture.
     std::filesystem::remove(frame);
     wffp::counter(wffp::file("capture"), request + 1);
@@ -509,6 +540,36 @@ int main() try {
                 expect(markers.size() >= 24 && markers.size() < bytes.size() &&
                            wffp::le32(markers.data() + 20) == 4,
                        "selection capture should contain only the four corners");
+                // The title is a small picture of its own, made of every nth pixel.
+                wffp::process(s, image, q, queue, 0, nullptr, done, hud, true, request,
+                              VK_IMAGE_LAYOUT_GENERAL, nullptr, 0, true);
+                check(vkQueueSubmit(queue, 1, &consume, VK_NULL_HANDLE));
+                check(vkQueueWaitIdle(queue));
+                wffp::collect_readback(s, true);
+                {
+                    std::ifstream input(wffp::pidfile("title"), std::ios::binary);
+                    std::vector<uint8_t> title((std::istreambuf_iterator<char>(input)), {});
+                    uint32_t step = wffp::title_step(s), field[6];
+                    expect(title.size() > 40 && title.size() < 140000, "title sample size");
+                    for (int i = 0; i < 6; ++i)
+                        field[i] = wffp::le32(title.data() + (i < 2 ? 4 + i * 4 : 16 + i * 4));
+                    auto [fw, fh, x, y, w, h] = field;
+                    expect(fw == extent.width / step && fh == extent.height / step &&
+                               x + w <= fw && y + h <= fh && title.size() == 40 + size_t(w) * h * 4,
+                           "invalid title sample");
+                    auto source = wffp::capture_regions(s, request, 0, true).at(0);
+                    for (uint32_t row = 0; row < h; ++row)
+                        for (uint32_t column = 0; column < w; ++column) {
+                            uint32_t px = source.x + column * step, py = source.y + row * step;
+                            if (px < hud.x + hud.w && py < hud.y + hud.h)
+                                continue; // Composed by the calls above.
+                            expect(!std::memcmp(title.data() + 40 + (size_t(row) * w + column) * 4,
+                                                expected.data() +
+                                                    (size_t(py) * extent.width + px) * 4,
+                                                4),
+                                   "title pixels changed");
+                        }
+                }
                 // Exercise the CPU fallback without creating a display or surface.
                 auto flags = d->families[family].queueFlags;
                 d->families[family].queueFlags &= ~VK_QUEUE_COMPUTE_BIT;
