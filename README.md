@@ -310,6 +310,7 @@ ultrawide resolutions. The compact `WFF2` frame message carries original frame
 dimensions/request, a region count, and each region's x/y/width/height followed by
 packed RGBA pixels. The CLI also accepts full-frame `WFF1` messages from older layers.
 Rebuild/install both the CLI and layer with `scripts/install-hud` to enable region capture.
-Capture still performs a synchronized readback on activation. The current layer
-waits for its own GPU work before releasing transient resources; this can add
-frame latency while visible. Queues without compute support use a CPU compositor.
+The game does not wait for this work: a capture is handed over by the first frame
+presented after the GPU finishes it. HUD pixels are read and uploaded only when they
+change, and GPU resources are reused per swapchain image until the HUD closes.
+Queues without compute support use a CPU compositor, which does wait for the GPU.
